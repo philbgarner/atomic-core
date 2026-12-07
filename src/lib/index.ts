@@ -34,6 +34,10 @@ export type { SpriteLayer, AngleOverride, AngleKey } from './rendering/billboard
 export { resolvePaletteBands, bandsFromFog, buildVariantTable, variantFor, computeLightLevels, findOffPaletteColors, DEFAULT_VARIANT_PATTERN, DEFAULT_PALETTE_LEVELS } from './rendering/paletteBands'
 export type { LightingMode, LightDistanceMetric, LightSource, PaletteBandsOptions, ResolvedPaletteBands, PaletteCheckResult } from './rendering/paletteBands'
 export type { BillboardPalette, BillboardPlacementOffset } from './rendering/billboardSprites'
+
+// Palette check post-process pass (off-palette pixels drawn magenta)
+export { parsePaletteColors, clampPaletteTolerance, PALETTE_CHECK_MAX_COLORS } from './rendering/paletteCheck'
+export type { PaletteCheckOptions } from './rendering/paletteCheck'
 export { createParticleSim, createParticleLayer, rampColor, parseHexColor } from './rendering/particles'
 export type { ParticleEmitterSpec, EmitterHandle, ParticleVec, ParticlePoint, ParticleView, ParticleSim, ParticleLayer, ParticleLayerOptions, ParticleLighting } from './rendering/particles'
 

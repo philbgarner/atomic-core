@@ -6404,11 +6404,12 @@ void main() {
 				}).y + (placement?.offsetY ?? 0)) * tileSize + floorY;
 				group.position.set(wx, wy, wz);
 				group.rotation.set(0, useYaw, 0, "YXZ");
-				const sprW = (ent.flipTimer ? Math.floor(performance.now() / 1e3 / ent.flipTimer) % 2 === 0 ? 1 : -1 : 1) * tileSize * (spriteMap.frameSize.w / expectedFrameSize);
+				const timerFlip = ent.flipTimer ? Math.floor(performance.now() / 1e3 / ent.flipTimer) % 2 === 0 ? 1 : -1 : 1;
+				const sprW = (placement?.flipX ?? ent.flipX ? -1 : 1) * timerFlip * tileSize * (spriteMap.frameSize.w / expectedFrameSize);
 				const sprH = tileSize * (spriteMap.frameSize.h / expectedFrameSize);
 				const widthFrac = opaqueBounds.right - opaqueBounds.left;
 				const heightFrac = opaqueBounds.bottom - opaqueBounds.top;
-				pickMesh.scale.set(sprW * widthFrac, sprH * heightFrac, 1);
+				pickMesh.scale.set(Math.abs(sprW) * widthFrac, sprH * heightFrac, 1);
 				const centerX = (opaqueBounds.left + opaqueBounds.right) * .5;
 				const centerY = (opaqueBounds.top + opaqueBounds.bottom) * .5;
 				const l1 = layerEntries[0]?.baseLayer, sc = (l1?.scale ?? 1) * placeScale;
@@ -7001,6 +7002,156 @@ void main() {
 		});
 	}
 	//#endregion
+	//#region src/lib/rendering/paletteCheck.ts
+	/**
+	* Palette check post-process pass: draws every final screen pixel whose
+	* colour is not in a palette as magenta (`#ff00ff`).
+	*
+	* Used by `createDungeonRenderer` (`paletteCheck` option and
+	* `renderer.setPaletteCheck()`). The renderer draws the scene to the screen as
+	* usual, copies the finished colour buffer into a texture, and draws a
+	* fullscreen triangle with {@link createPaletteCheckPass}'s material over it.
+	* Because the copy holds the exact bytes the unchecked frame put on screen,
+	* the pass cannot change how on-palette pixels look (no colour-space
+	* conversion happens anywhere on the way).
+	*/
+	/** Most palette colours the pass can test against (fixed shader array size). */
+	var PALETTE_CHECK_MAX_COLORS = 64;
+	/**
+	* Parse palette entries (CSS colour strings or `0xRRGGBB` numbers) into
+	* 0-255 `[r, g, b]` triplets, as written to an 8-bit sRGB canvas.
+	* Throws an `Error` for an empty palette, more than
+	* {@link PALETTE_CHECK_MAX_COLORS} entries, or an entry that isn't a colour.
+	*/
+	function parsePaletteColors(palette) {
+		if (!Array.isArray(palette) || palette.length === 0) throw new Error("paletteCheck: palette must be a non-empty array of colours");
+		if (palette.length > 64) throw new Error(`paletteCheck: palette has ${palette.length} colours, the most supported is 64`);
+		const c = new three.Color();
+		return palette.map((p, i) => {
+			let hex;
+			if (typeof p === "number") {
+				if (!Number.isInteger(p) || p < 0 || p > 16777215) throw new Error(`paletteCheck: palette[${i}] (${p}) is not a 0xRRGGBB number`);
+				hex = p;
+			} else if (typeof p === "string" && p.trim() !== "") {
+				c.setRGB(-1, -1, -1, three.LinearSRGBColorSpace);
+				c.set(p);
+				if (c.r < 0) throw new Error(`paletteCheck: palette[${i}] ("${p}") is not a CSS colour`);
+				hex = c.getHex();
+			} else throw new Error(`paletteCheck: palette[${i}] is not a colour string or number`);
+			return [
+				hex >> 16 & 255,
+				hex >> 8 & 255,
+				hex & 255
+			];
+		});
+	}
+	/**
+	* Normalise a tolerance: whole number 0-255, with `undefined` and non-finite
+	* values treated as 0 (exact match).
+	*/
+	function clampPaletteTolerance(tolerance) {
+		if (typeof tolerance !== "number" || !Number.isFinite(tolerance)) return 0;
+		return Math.min(255, Math.max(0, Math.round(tolerance)));
+	}
+	var VERTEX = `
+void main() {
+  // Fullscreen triangle from the three vertex positions (-1,-1), (3,-1), (-1,3).
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}
+`;
+	var FRAGMENT = `
+precision highp float;
+uniform sampler2D tFrame;
+uniform vec3 uPalette[64];
+uniform int uCount;
+uniform float uTolerance;
+
+void main() {
+  // texelFetch: the exact stored bytes of this pixel, no filtering or UV maths.
+  vec4 src = texelFetch(tFrame, ivec2(gl_FragCoord.xy), 0);
+  vec3 c = floor(src.rgb * 255.0 + 0.5);
+  for (int i = 0; i < 64; i++) {
+    if (i >= uCount) break;
+    vec3 d = abs(c - uPalette[i]);
+    // Integer-valued floats: the 0.5 margin absorbs float rounding.
+    if (max(d.r, max(d.g, d.b)) <= uTolerance + 0.5) {
+      gl_FragColor = src;
+      return;
+    }
+  }
+  gl_FragColor = vec4(1.0, 0.0, 1.0, 1.0);
+}
+`;
+	/**
+	* Build the fullscreen palette check pass. `colors` are 0-255 triplets from
+	* {@link parsePaletteColors}; `tolerance` from {@link clampPaletteTolerance}.
+	*/
+	function createPaletteCheckPass(colors, tolerance) {
+		const paletteUniform = Array.from({ length: 64 }, () => new three.Vector3());
+		const material = new three.ShaderMaterial({
+			vertexShader: VERTEX,
+			fragmentShader: FRAGMENT,
+			uniforms: {
+				tFrame: { value: null },
+				uPalette: { value: paletteUniform },
+				uCount: { value: 0 },
+				uTolerance: { value: 0 }
+			},
+			depthTest: false,
+			depthWrite: false,
+			toneMapped: false,
+			fog: false
+		});
+		const geometry = new three.BufferGeometry();
+		geometry.setAttribute("position", new three.Float32BufferAttribute([
+			-1,
+			-1,
+			0,
+			3,
+			-1,
+			0,
+			-1,
+			3,
+			0
+		], 3));
+		const mesh = new three.Mesh(geometry, material);
+		mesh.frustumCulled = false;
+		const blitScene = new three.Scene();
+		blitScene.add(mesh);
+		const blitCamera = new three.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+		let frameTex = null;
+		function setPalette(list, tol) {
+			for (let i = 0; i < 64; i++) {
+				const rgb = list[i];
+				paletteUniform[i].set(rgb?.[0] ?? 0, rgb?.[1] ?? 0, rgb?.[2] ?? 0);
+			}
+			material.uniforms.uCount.value = Math.min(list.length, 64);
+			material.uniforms.uTolerance.value = tol;
+		}
+		setPalette(colors, tolerance);
+		return {
+			apply(renderer, width, height) {
+				if (!frameTex || frameTex.image.width !== width || frameTex.image.height !== height) {
+					frameTex?.dispose();
+					frameTex = new three.FramebufferTexture(width, height);
+					material.uniforms.tFrame.value = frameTex;
+				}
+				renderer.copyFramebufferToTexture(frameTex);
+				const prevAutoClear = renderer.autoClear;
+				renderer.autoClear = false;
+				renderer.render(blitScene, blitCamera);
+				renderer.autoClear = prevAutoClear;
+			},
+			setPalette,
+			dispose() {
+				frameTex?.dispose();
+				frameTex = null;
+				material.dispose();
+				geometry.dispose();
+			}
+		};
+	}
+	//#endregion
 	//#region src/lib/rendering/atlasGeometry.ts
 	var HALF_PI = Math.PI / 2;
 	function vertexAO(s1, s2, c) {
@@ -7588,6 +7739,39 @@ void main() {
 		}
 		const scene = new three.Scene();
 		scene.fog = new three.Fog(fogColor, fogNear, fogFar);
+		const overlayScene = new three.Scene();
+		overlayScene.fog = scene.fog;
+		let paletteCheckPass = null;
+		function setPaletteCheckImpl(palette, tolerance) {
+			if (palette === null) {
+				paletteCheckPass?.dispose();
+				paletteCheckPass = null;
+				return;
+			}
+			const colors = parsePaletteColors(palette);
+			const tol = clampPaletteTolerance(tolerance);
+			if (paletteCheckPass) paletteCheckPass.setPalette(colors, tol);
+			else paletteCheckPass = createPaletteCheckPass(colors, tol);
+		}
+		if (options.paletteCheck) setPaletteCheckImpl(options.paletteCheck.palette, options.paletteCheck.tolerance);
+		const paletteBufSize = new three.Vector2();
+		/**
+		* Draw one frame: the level scene, the palette check pass (when on), then
+		* `overlayScene` (when it has anything and `withOverlay`).
+		*/
+		function renderFrame(withOverlay) {
+			glRenderer.render(scene, camera);
+			if (paletteCheckPass) {
+				glRenderer.getDrawingBufferSize(paletteBufSize);
+				paletteCheckPass.apply(glRenderer, paletteBufSize.x, paletteBufSize.y);
+			}
+			if (withOverlay && overlayScene.children.length > 0) {
+				const prevAutoClear = glRenderer.autoClear;
+				glRenderer.autoClear = false;
+				glRenderer.render(overlayScene, camera);
+				glRenderer.autoClear = prevAutoClear;
+			}
+		}
 		let skyboxTex = null;
 		let skyboxOwned = false;
 		function applySkybox(tex, owned) {
@@ -8999,7 +9183,7 @@ void main() {
 				levelAt: paletteLevelAt,
 				levelCount: paletteCfg.bands.length
 			});
-			glRenderer.render(scene, camera);
+			renderFrame(true);
 		}
 		function getFloorOffset(tx, tz) {
 			const outputs = game.dungeon.outputs;
@@ -9181,6 +9365,7 @@ void main() {
 		}
 		return {
 			scene,
+			overlayScene,
 			camera,
 			canvas,
 			addLight(light) {
@@ -9411,8 +9596,11 @@ void main() {
 			getLightLevel(x, z) {
 				return paletteLevelAt(x, z);
 			},
+			setPaletteCheck(palette, tolerance) {
+				setPaletteCheckImpl(palette, tolerance);
+			},
 			validatePalette(palette) {
-				glRenderer.render(scene, camera);
+				renderFrame(false);
 				const gl = glRenderer.getContext();
 				const w = gl.drawingBufferWidth;
 				const h = gl.drawingBufferHeight;
@@ -9423,6 +9611,8 @@ void main() {
 			destroy() {
 				cancelAnimationFrame(rafId);
 				particleLayer.dispose();
+				paletteCheckPass?.dispose();
+				paletteCheckPass = null;
 				orbitControls?.dispose();
 				orbitControls = null;
 				ro.disconnect();
@@ -11272,6 +11462,7 @@ void main() {
 	exports.IS_LIGHT_PASSABLE = IS_LIGHT_PASSABLE;
 	exports.IS_WALKABLE = IS_WALKABLE;
 	exports.MAX_MASS = MAX_MASS;
+	exports.PALETTE_CHECK_MAX_COLORS = PALETTE_CHECK_MAX_COLORS;
 	exports.THEMES = THEMES;
 	exports.THEME_KEYS = THEME_KEYS;
 	exports.attachDecorator = attachDecorator;
@@ -11282,6 +11473,7 @@ void main() {
 	exports.bandsFromFog = bandsFromFog;
 	exports.buildColliderFlags = buildColliderFlags;
 	exports.buildVariantTable = buildVariantTable;
+	exports.clampPaletteTolerance = clampPaletteTolerance;
 	exports.colliderFlagsFromSolid = colliderFlagsFromSolid;
 	exports.computeDoorProgress = computeDoorProgress;
 	exports.computeLightLevels = computeLightLevels;
@@ -11326,6 +11518,7 @@ void main() {
 	exports.makeRng = makeRng;
 	exports.packedAtlasResolver = packedAtlasResolver;
 	exports.parseHexColor = parseHexColor;
+	exports.parsePaletteColors = parsePaletteColors;
 	exports.placeFluidCircle = placeFluidCircle;
 	exports.rampColor = rampColor;
 	exports.registerTheme = registerTheme;

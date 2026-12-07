@@ -94,6 +94,11 @@ export interface BillboardPlacementOffset {
     offsetZ?: number;
     /** Uniform scale multiplier on every layer; the sprite stays floor-anchored. */
     scale?: number;
+    /**
+     * Mirror the billboard horizontally when true. Takes precedence over
+     * `entity.flipX` when set. Read every frame, like the offsets above.
+     */
+    flipX?: boolean;
 }
 export interface BillboardHandle {
     /**

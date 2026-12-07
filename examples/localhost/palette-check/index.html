@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>atomic-core — Palette Check Example</title>
+        <link rel="stylesheet" href="./styles.css" />
+    </head>
+    <body>
+        <div id="sidebar">
+            <h1>atomic-core</h1>
+            <div id="check">
+                <label><input type="checkbox" id="pc-on" checked /> Palette check (DB32)</label>
+                <label>Tolerance <input type="range" id="pc-tol" min="0" max="16" step="1" value="0" /> <span id="pc-tol-val">0</span></label>
+                <label><input type="checkbox" id="pc-card" checked /> Palette card (left half)</label>
+                <label><input type="checkbox" id="pc-overlay" checked /> Overlay (overlayScene, unchecked)</label>
+                <button id="pc-compare">Compare off / on</button>
+            </div>
+            <div id="snapshots">
+                <figure><canvas id="snap-off"></canvas><figcaption>check off</figcaption></figure>
+                <figure><canvas id="snap-on"></canvas><figcaption>check on</figcaption></figure>
+            </div>
+            <div id="result">Press "Compare off / on".</div>
+            <div id="controls">
+                WASD / Arrow keys — move<br />
+                Q / E — turn left / right<br />
+                Left half: DB32 swatches drawn by a built-in material (top) and a raw
+                ShaderMaterial (bottom). Right half: shaded dungeon (off-palette, so magenta).
+            </div>
+        </div>
+
+        <div id="canvas-wrap">
+            <div id="viewport"></div>
+        </div>
+
+        <!-- Expose THREE as a global from the local ESM build (UMD was removed in r160+) -->
+        <script type="module">
+            import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.183.2/build/three.module.js";
+            window.THREE = THREE;
+        </script>
+        <script src="../../../dist/atomic-core.iife.js" defer></script>
+        <script src="./palette-check.js" defer></script>
+    </body>
+</html>

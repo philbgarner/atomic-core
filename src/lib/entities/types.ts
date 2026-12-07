@@ -42,6 +42,15 @@ export type EntityBase = {
    * camera-facing billboard quad with layered sprite support.
    */
   spriteMap?: SpriteMap;
+  /**
+   * Mirror the billboard horizontally when true. Read every frame by the
+   * billboard's `update()`, like `offsetX`, so toggling it takes effect on
+   * the next frame with no `setObjects()`/rebuild call. A per-placement
+   * `ObjectPlacement.flipX` (passed into `update()`) overrides this when set.
+   * The pick mesh is never flipped — only the visible layer meshes are —
+   * so clicking a flipped entity still works.
+   */
+  flipX?: boolean;
   /** Developer-defined attributes (hp, maxHp, attack, xp, etc.). */
   [key: string]: unknown;
 };
@@ -102,6 +111,15 @@ export interface ObjectPlacement {
    * via the dungeon renderer's `setObjects()` method.
    */
   spriteMap?: SpriteMap;
+  /**
+   * Mirror the billboard horizontally when true. Read every frame in the
+   * billboard's `update()`, so `placement.flipX = true` takes effect on the
+   * next frame with no `setObjects()` call — the same way `offsetX`/`offsetZ`
+   * work. Only the visible layer meshes flip; the pick mesh is kept at its
+   * unflipped (absolute) scale with its centre mirrored, so clicking a
+   * flipped placement still hits it.
+   */
+  flipX?: boolean;
 }
 
 /** A mobile (billboard sprite) placed in the world. */

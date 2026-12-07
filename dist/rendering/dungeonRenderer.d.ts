@@ -4,6 +4,7 @@ import { DirectionFaceMap } from './tileAtlas';
 import { PackedAtlas } from './textureLoader';
 import { LightingMode, LightSource, PaletteBandsOptions, PaletteCheckResult } from './paletteBands';
 import { EmitterHandle, ParticleEmitterSpec } from './particles';
+import { PaletteCheckOptions } from './paletteCheck';
 import { SkyboxOptions } from './skybox';
 import { DoorRecord } from '../dungeon/doors';
 import { EasingName, EasingFn } from '../animations/easing';
@@ -36,6 +37,7 @@ export type { FaceTileSpec, DirectionFaceMap } from './tileAtlas';
 export type { LightingMode, LightSource, LightDistanceMetric, PaletteBandsOptions, PaletteCheckResult, } from './paletteBands';
 export type { SpriteMap } from './billboardSprites';
 export type { EmitterHandle, ParticleEmitterSpec } from './particles';
+export type { PaletteCheckOptions } from './paletteCheck';
 export type { SkyboxFaces, SkyboxOptions } from './skybox';
 /**
  * Information about a dungeon cell returned by mouse interaction callbacks.
@@ -306,6 +308,16 @@ export type DungeonRendererOptions = {
     lightingMode?: LightingMode;
     /** Settings for `lightingMode: 'paletteBands'`. See {@link PaletteBandsOptions}. */
     paletteBands?: PaletteBandsOptions;
+    /**
+     * Palette check (art QA): after each frame is drawn, every pixel whose
+     * colour isn't in `palette` (within `tolerance`) is redrawn magenta
+     * (`#ff00ff`). It checks the final screen pixels, after lighting, fog,
+     * sprites and particles. Objects in `renderer.overlayScene` are drawn after
+     * the check and are never checked. Off when omitted or `null`; change at
+     * runtime with `setPaletteCheck()`. Throws on an invalid palette (see
+     * {@link PaletteCheckOptions}).
+     */
+    paletteCheck?: PaletteCheckOptions | null;
 };
 /** Which class of dungeon geometry a layer targets. */
 export type LayerTarget = "floor" | "ceil" | "wall" | "floorSkirt" | "ceilSkirt";
@@ -371,6 +383,18 @@ export type DungeonRenderer = {
      *   `renderer.camera.add(new THREE.PointLight(0xffaa44, 5, 20))`
      */
     scene: THREE.Scene;
+    /**
+     * A second scene drawn with the same camera after `scene` (and after the
+     * palette check pass), on top of the finished frame. Use it for editor or
+     * debug overlays (selection highlights, placement ghosts, markers) that must
+     * not be palette-checked. It is depth-tested against the level geometry
+     * (the depth buffer is kept), shares `scene.fog`, has no background and no
+     * lights of its own (add lights here if overlay materials need them; lights
+     * in `scene` don't reach it). Objects must be added to this scene itself,
+     * not parented under objects in `scene`. Nothing is drawn while it is empty.
+     * The renderer doesn't dispose objects added here.
+     */
+    overlayScene: THREE.Scene;
     /**
      * The PerspectiveCamera tracking the player.
      * Attach lights as children for player-relative effects:
@@ -606,9 +630,25 @@ export type DungeonRenderer = {
     /**
      * Dev tool: render a frame and count pixels whose colour isn't in
      * `palette` (CSS colour strings or `0xRRGGBB` numbers). Useful for
-     * checking that `'paletteBands'` output obeys the art palette.
+     * checking that `'paletteBands'` output obeys the art palette. Reads back
+     * the frame without `overlayScene`. While the palette check pass is on it
+     * reads the checked image, so its magenta pixels count as off-palette
+     * (unless `palette` contains `#ff00ff`).
      */
     validatePalette(palette: (string | number)[]): PaletteCheckResult;
+    /**
+     * Turn the palette check pass on, update it, or (with `null`) turn it off.
+     * While on, every final screen pixel whose colour isn't in `palette` (CSS
+     * colour strings or `0xRRGGBB` numbers, 1-64 entries) is drawn magenta
+     * (`#ff00ff`). `tolerance` (default `0`, exact match) is how many 0-255
+     * steps any one channel may differ from a palette colour; it is rounded and
+     * clamped to 0-255. `overlayScene` is drawn after the pass and is never
+     * checked. Turning it off releases the pass's GPU resources, so an
+     * unchecked frame costs nothing extra; updating while on only changes
+     * uniforms. Throws an `Error` for an invalid palette (the current setting
+     * is left unchanged). See {@link PaletteCheckOptions}.
+     */
+    setPaletteCheck(palette: (string | number)[] | null, tolerance?: number): void;
     /**
      * Start a particle emitter (gas, flames, sparks, projectiles, …). Particles
      * are palette-safe square points stepped every frame, so they animate in

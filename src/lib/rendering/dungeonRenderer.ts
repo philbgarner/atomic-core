@@ -67,6 +67,13 @@ import { createParticleLayer } from "./particles";
 import type { EmitterHandle, ParticleEmitterSpec } from "./particles";
 export type { EmitterHandle, ParticleEmitterSpec } from "./particles";
 import { loadSkybox } from "./skybox";
+import {
+  createPaletteCheckPass,
+  parsePaletteColors,
+  clampPaletteTolerance,
+} from "./paletteCheck";
+import type { PaletteCheckOptions, PaletteCheckPass } from "./paletteCheck";
+export type { PaletteCheckOptions } from "./paletteCheck";
 import type { SkyboxOptions } from "./skybox";
 export type { SkyboxFaces, SkyboxOptions } from "./skybox";
 import {
@@ -353,6 +360,16 @@ export type DungeonRendererOptions = {
   lightingMode?: LightingMode;
   /** Settings for `lightingMode: 'paletteBands'`. See {@link PaletteBandsOptions}. */
   paletteBands?: PaletteBandsOptions;
+  /**
+   * Palette check (art QA): after each frame is drawn, every pixel whose
+   * colour isn't in `palette` (within `tolerance`) is redrawn magenta
+   * (`#ff00ff`). It checks the final screen pixels, after lighting, fog,
+   * sprites and particles. Objects in `renderer.overlayScene` are drawn after
+   * the check and are never checked. Off when omitted or `null`; change at
+   * runtime with `setPaletteCheck()`. Throws on an invalid palette (see
+   * {@link PaletteCheckOptions}).
+   */
+  paletteCheck?: PaletteCheckOptions | null;
 };
 
 // ---------------------------------------------------------------------------
@@ -440,6 +457,18 @@ export type DungeonRenderer = {
    *   `renderer.camera.add(new THREE.PointLight(0xffaa44, 5, 20))`
    */
   scene: THREE.Scene;
+  /**
+   * A second scene drawn with the same camera after `scene` (and after the
+   * palette check pass), on top of the finished frame. Use it for editor or
+   * debug overlays (selection highlights, placement ghosts, markers) that must
+   * not be palette-checked. It is depth-tested against the level geometry
+   * (the depth buffer is kept), shares `scene.fog`, has no background and no
+   * lights of its own (add lights here if overlay materials need them; lights
+   * in `scene` don't reach it). Objects must be added to this scene itself,
+   * not parented under objects in `scene`. Nothing is drawn while it is empty.
+   * The renderer doesn't dispose objects added here.
+   */
+  overlayScene: THREE.Scene;
   /**
    * The PerspectiveCamera tracking the player.
    * Attach lights as children for player-relative effects:
@@ -685,9 +714,25 @@ export type DungeonRenderer = {
   /**
    * Dev tool: render a frame and count pixels whose colour isn't in
    * `palette` (CSS colour strings or `0xRRGGBB` numbers). Useful for
-   * checking that `'paletteBands'` output obeys the art palette.
+   * checking that `'paletteBands'` output obeys the art palette. Reads back
+   * the frame without `overlayScene`. While the palette check pass is on it
+   * reads the checked image, so its magenta pixels count as off-palette
+   * (unless `palette` contains `#ff00ff`).
    */
   validatePalette(palette: (string | number)[]): PaletteCheckResult;
+  /**
+   * Turn the palette check pass on, update it, or (with `null`) turn it off.
+   * While on, every final screen pixel whose colour isn't in `palette` (CSS
+   * colour strings or `0xRRGGBB` numbers, 1-64 entries) is drawn magenta
+   * (`#ff00ff`). `tolerance` (default `0`, exact match) is how many 0-255
+   * steps any one channel may differ from a palette colour; it is rounded and
+   * clamped to 0-255. `overlayScene` is drawn after the pass and is never
+   * checked. Turning it off releases the pass's GPU resources, so an
+   * unchecked frame costs nothing extra; updating while on only changes
+   * uniforms. Throws an `Error` for an invalid palette (the current setting
+   * is left unchanged). See {@link PaletteCheckOptions}.
+   */
+  setPaletteCheck(palette: (string | number)[] | null, tolerance?: number): void;
   /**
    * Start a particle emitter (gas, flames, sparks, projectiles, …). Particles
    * are palette-safe square points stepped every frame, so they animate in
@@ -810,6 +855,50 @@ export function createDungeonRenderer(
   // ── Scene ─────────────────────────────────────────────────────────────────
   const scene = new THREE.Scene();
   scene.fog = new THREE.Fog(fogColor, fogNear, fogFar);
+  // Editor/debug overlays, drawn after the palette check (see overlayScene).
+  const overlayScene = new THREE.Scene();
+  overlayScene.fog = scene.fog;
+
+  // ── Palette check pass ────────────────────────────────────────────────────
+  // Off: no resources, renderFrame() is a plain render. On: the frame is drawn
+  // to the screen as usual, then copied and re-drawn through the check shader
+  // (paletteCheck.ts), so on-palette pixels keep their exact bytes.
+  let paletteCheckPass: PaletteCheckPass | null = null;
+  function setPaletteCheckImpl(
+    palette: (string | number)[] | null,
+    tolerance?: number,
+  ): void {
+    if (palette === null) {
+      paletteCheckPass?.dispose();
+      paletteCheckPass = null;
+      return;
+    }
+    const colors = parsePaletteColors(palette);
+    const tol = clampPaletteTolerance(tolerance);
+    if (paletteCheckPass) paletteCheckPass.setPalette(colors, tol);
+    else paletteCheckPass = createPaletteCheckPass(colors, tol);
+  }
+  if (options.paletteCheck) {
+    setPaletteCheckImpl(options.paletteCheck.palette, options.paletteCheck.tolerance);
+  }
+  const paletteBufSize = new THREE.Vector2();
+  /**
+   * Draw one frame: the level scene, the palette check pass (when on), then
+   * `overlayScene` (when it has anything and `withOverlay`).
+   */
+  function renderFrame(withOverlay: boolean): void {
+    glRenderer.render(scene, camera);
+    if (paletteCheckPass) {
+      glRenderer.getDrawingBufferSize(paletteBufSize);
+      paletteCheckPass.apply(glRenderer, paletteBufSize.x, paletteBufSize.y);
+    }
+    if (withOverlay && overlayScene.children.length > 0) {
+      const prevAutoClear = glRenderer.autoClear;
+      glRenderer.autoClear = false;
+      glRenderer.render(overlayScene, camera);
+      glRenderer.autoClear = prevAutoClear;
+    }
+  }
 
   // ── Skybox ────────────────────────────────────────────────────────────────
   // Tracks the active cube texture so we can dispose URL-loaded textures on
@@ -3224,7 +3313,7 @@ export function createDungeonRenderer(
       },
     );
 
-    glRenderer.render(scene, camera);
+    renderFrame(true);
   }
 
   function getFloorOffset(tx: number, tz: number): number {
@@ -3475,6 +3564,7 @@ export function createDungeonRenderer(
   // ── Public handle ─────────────────────────────────────────────────────────
   return {
     scene,
+    overlayScene,
     camera,
     canvas,
     addLight<T extends THREE.Light>(light: T): T {
@@ -3751,8 +3841,11 @@ export function createDungeonRenderer(
     getLightLevel(x, z) {
       return paletteLevelAt(x, z);
     },
+    setPaletteCheck(palette, tolerance) {
+      setPaletteCheckImpl(palette, tolerance);
+    },
     validatePalette(palette) {
-      glRenderer.render(scene, camera);
+      renderFrame(false);
       const gl = glRenderer.getContext();
       const w = gl.drawingBufferWidth;
       const h = gl.drawingBufferHeight;
@@ -3763,6 +3856,8 @@ export function createDungeonRenderer(
     destroy() {
       cancelAnimationFrame(rafId);
       particleLayer.dispose();
+      paletteCheckPass?.dispose();
+      paletteCheckPass = null;
       orbitControls?.dispose();
       orbitControls = null;
       ro.disconnect();

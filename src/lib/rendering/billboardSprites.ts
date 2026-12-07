@@ -181,6 +181,11 @@ export interface BillboardPlacementOffset {
 	offsetZ?: number;
 	/** Uniform scale multiplier on every layer; the sprite stays floor-anchored. */
 	scale?: number;
+	/**
+	 * Mirror the billboard horizontally when true. Takes precedence over
+	 * `entity.flipX` when set. Read every frame, like the offsets above.
+	 */
+	flipX?: boolean;
 }
 
 export interface BillboardHandle {
@@ -456,13 +461,20 @@ export function createBillboard(
 			// we should probably use the actual sprite sizes, but we'll use the passed frameSize and thus allow tiny and large-sized monsters
 			// to exist. Expected tile size is 64 pixels (anything less just looks bad)
 			// added a simple flip timer here for fire and other basic animating effects
-			const flipx = ent.flipTimer ? (Math.floor((performance.now() / 1000) / (ent.flipTimer as number)) % 2 === 0 ? 1 : -1) : 1;
+			const timerFlip = ent.flipTimer ? (Math.floor((performance.now() / 1000) / (ent.flipTimer as number)) % 2 === 0 ? 1 : -1) : 1;
+			// `placement.flipX` (per-placement override) wins over `entity.flipX`; both are
+			// read every frame, so toggling either takes effect next frame, no setObjects() call.
+			const flipSign = (placement?.flipX ?? (ent as { flipX?: boolean }).flipX) ? -1 : 1;
+			const flipx = flipSign * timerFlip;
 			const sprW = flipx * tileSize * (spriteMap.frameSize.w / expectedFrameSize);
 			const sprH = tileSize * (spriteMap.frameSize.h / expectedFrameSize);
 
 			const widthFrac = opaqueBounds.right - opaqueBounds.left;
 			const heightFrac = opaqueBounds.bottom - opaqueBounds.top;
-			pickMesh.scale.set(sprW * widthFrac, sprH * heightFrac, 1);
+			// Pick mesh is never flipped: a negative scale would flip its winding, and its
+			// FrontSide material would then miss raycasts. Mirror its x centre instead (below,
+			// via `centerX * sprW`), which keeps it aligned with the flipped visible layers.
+			pickMesh.scale.set(Math.abs(sprW) * widthFrac, sprH * heightFrac, 1);
 			const centerX = (opaqueBounds.left + opaqueBounds.right) * 0.5;
 			const centerY = (opaqueBounds.top + opaqueBounds.bottom) * 0.5;
 			// minor inconvenience, pickmesh assumes scale constant across all layers
