@@ -3327,7 +3327,10 @@
 					ceilSkirtBase: [],
 					floorSkirtBase: [],
 					skyPanels: [],
-					ceilingPanels: []
+					ceilingPanels: [],
+					floorRotation: 0,
+					wallRotation: 0,
+					ceilRotation: 0
 				});
 			},
 			set(x, y, spriteName, options) {
@@ -5927,6 +5930,21 @@ void main() {
 		return resolver?.(tile) ?? 0;
 	}
 	//#endregion
+	//#region src/lib/rendering/faceRotation.ts
+	/**
+	* Read the quarter-turn rotation of one surface from a cell's paint.
+	* Returns 0 when the paint or the field is missing. Any other number is
+	* masked to 0–3 with `& 3`.
+	*/
+	function paintRotation(paint, surface) {
+		if (!paint) return 0;
+		return ((surface === "floor" ? paint.floorRotation : surface === "wall" ? paint.wallRotation : paint.ceilRotation) ?? 0) & 3;
+	}
+	/** Add two quarter-turn rotations, wrapping to 0–3: `(a + b) & 3`. */
+	function addRotation(a, b) {
+		return a + b & 3;
+	}
+	//#endregion
 	//#region src/lib/rendering/textureLoader.ts
 	/**
 	* Convert a PackedSprite rotation (degrees CW) to a FaceRotation index
@@ -8153,6 +8171,9 @@ void main() {
 		let skyPanelMesh = null;
 		let ceilingPanelMesh = null;
 		let dungeonBuilt = false;
+		let builtRotations = /* @__PURE__ */ new Map();
+		let rotationRebuildQueued = false;
+		let rendererDestroyed = false;
 		let floorCellMap = [];
 		let ceilCellMap = [];
 		let wallCellMap = [];
@@ -8290,6 +8311,7 @@ void main() {
 			const outputs = game.dungeon.outputs;
 			if (!outputs) return;
 			dungeonBuilt = true;
+			rotationRebuildQueued = false;
 			const ceilHeightTex = outputs.textures.ceilingHeightOffset;
 			if (ceilHeightTex) {
 				for (const mat of [
@@ -8310,6 +8332,15 @@ void main() {
 					tile: fallbackId,
 					rotation: 0
 				};
+			}
+			const paintMap = game.dungeon.paintMap;
+			builtRotations = /* @__PURE__ */ new Map();
+			for (const [key, p] of paintMap) {
+				const packed = paintRotation(p, "floor") | paintRotation(p, "wall") << 2 | paintRotation(p, "ceil") << 4;
+				if (packed !== 0) builtRotations.set(key, packed);
+			}
+			function cellPaint(cx, cz) {
+				return paintMap.get(`${cx},${cz}`);
 			}
 			floorCellMap = [];
 			ceilCellMap = [];
@@ -8336,6 +8367,8 @@ void main() {
 			const floorEdgesAo = [];
 			const ceilEdgesAo = [];
 			const wallNormals = [];
+			const floorRots = [];
+			const ceilRots = [];
 			const wallRots = [];
 			const floorEdgeRots = [];
 			const ceilEdgeRots = [];
@@ -8399,6 +8432,7 @@ void main() {
 				if (floorVal !== 0) {
 					floors.push(makeFaceMatrix(wx, fvo, wz, -HALF_PI, 0, 0, tileSize, tileSize));
 					floorRects.push(getUvRect(floorId));
+					floorRots.push(paintRotation(cellPaint(cx, cz), "floor"));
 					floorCellMap.push({
 						cx,
 						cz
@@ -8421,6 +8455,7 @@ void main() {
 				if (!isOpenSky) {
 					ceils.push(makeFaceMatrix(wx, cvo + ceilingH, wz, HALF_PI, 0, 0, tileSize, tileSize));
 					ceilRects.push(getUvRect(ceilId));
+					ceilRots.push(paintRotation(cellPaint(cx, cz), "ceil"));
 					ceilCellMap.push({
 						cx,
 						cz
@@ -8436,7 +8471,7 @@ void main() {
 					const s = spec(wallTiles, "north", wallId);
 					walls.push(makeFaceMatrix(wx, nfvo + wallMidY, cz * tileSize, 0, 0, 0, tileSize, ceilingH));
 					wallRects.push(getUvRect(resolveTile(s.tile, resolver)));
-					wallRots.push(s.rotation ?? 0);
+					wallRots.push(addRotation(s.rotation ?? 0, paintRotation(cellPaint(cx, cz - 1), "wall")));
 					wallNormals.push(0, 1);
 					wallCellMap.push({
 						cx,
@@ -8453,7 +8488,7 @@ void main() {
 					const s = spec(wallTiles, "south", wallId);
 					walls.push(makeFaceMatrix(wx, nfvo + wallMidY, (cz + 1) * tileSize, 0, Math.PI, 0, tileSize, ceilingH));
 					wallRects.push(getUvRect(resolveTile(s.tile, resolver)));
-					wallRots.push(s.rotation ?? 0);
+					wallRots.push(addRotation(s.rotation ?? 0, paintRotation(cellPaint(cx, cz + 1), "wall")));
 					wallNormals.push(0, -1);
 					wallCellMap.push({
 						cx,
@@ -8470,7 +8505,7 @@ void main() {
 					const s = spec(wallTiles, "west", wallId);
 					walls.push(makeFaceMatrix(cx * tileSize, nfvo + wallMidY, wz, 0, HALF_PI, 0, tileSize, ceilingH));
 					wallRects.push(getUvRect(resolveTile(s.tile, resolver)));
-					wallRots.push(s.rotation ?? 0);
+					wallRots.push(addRotation(s.rotation ?? 0, paintRotation(cellPaint(cx - 1, cz), "wall")));
 					wallNormals.push(1, 0);
 					wallCellMap.push({
 						cx: cx - 1,
@@ -8487,7 +8522,7 @@ void main() {
 					const s = spec(wallTiles, "east", wallId);
 					walls.push(makeFaceMatrix((cx + 1) * tileSize, nfvo + wallMidY, wz, 0, -HALF_PI, 0, tileSize, ceilingH));
 					wallRects.push(getUvRect(resolveTile(s.tile, resolver)));
-					wallRots.push(s.rotation ?? 0);
+					wallRots.push(addRotation(s.rotation ?? 0, paintRotation(cellPaint(cx + 1, cz), "wall")));
 					wallNormals.push(-1, 0);
 					wallCellMap.push({
 						cx: cx + 1,
@@ -8728,10 +8763,10 @@ void main() {
 			const [wallCX, wallCZ] = cellArrays(wallCellMap);
 			const [fEdgeCX, fEdgeCZ] = cellArrays(floorEdgeCellMap);
 			const [cEdgeCX, cEdgeCZ] = cellArrays(ceilEdgeCellMap);
-			floorMesh = buildInstancedMesh(floors, floorRects, floorMat, !!packedAtlas, void 0, void 0, void 0, floorCX, floorCZ, aoEnabled && floorsAo.length ? new Float32Array(floorsAo) : void 0);
+			floorMesh = buildInstancedMesh(floors, floorRects, floorMat, !!packedAtlas, void 0, floorRots, void 0, floorCX, floorCZ, aoEnabled && floorsAo.length ? new Float32Array(floorsAo) : void 0);
 			scene.add(floorMesh);
 			meshToCellMap.set(floorMesh, floorCellMap);
-			ceilMesh = buildInstancedMesh(ceils, ceilRects, ceilMat, !!packedAtlas, void 0, void 0, void 0, ceilCX, ceilCZ, aoEnabled && ceilsAo.length ? new Float32Array(ceilsAo) : void 0);
+			ceilMesh = buildInstancedMesh(ceils, ceilRects, ceilMat, !!packedAtlas, void 0, ceilRots, void 0, ceilCX, ceilCZ, aoEnabled && ceilsAo.length ? new Float32Array(ceilsAo) : void 0);
 			scene.add(ceilMesh);
 			meshToCellMap.set(ceilMesh, ceilCellMap);
 			wallMesh = buildInstancedMesh(walls, wallRects, wallMat, !!packedAtlas, void 0, wallRots, void 0, wallCX, wallCZ, aoEnabled && wallsAo.length ? new Float32Array(wallsAo) : void 0, new Float32Array(wallNormals));
@@ -9282,6 +9317,15 @@ void main() {
 		}
 		function onCellPaint(e) {
 			updateOverlayCell(e.x, e.z, e);
+			if (!dungeonBuilt) return;
+			const built = builtRotations.get(`${e.x},${e.z}`) ?? 0;
+			if (!(e.floorRotation !== void 0 && (e.floorRotation & 3) !== (built & 3) || e.wallRotation !== void 0 && (e.wallRotation & 3) !== (built >> 2 & 3) || e.ceilRotation !== void 0 && (e.ceilRotation & 3) !== (built >> 4 & 3)) || rotationRebuildQueued) return;
+			rotationRebuildQueued = true;
+			queueMicrotask(() => {
+				if (!rotationRebuildQueued || rendererDestroyed) return;
+				rotationRebuildQueued = false;
+				doRebuild();
+			});
 		}
 		function onCellSolidChanged(_e) {
 			doRebuild();
@@ -9609,6 +9653,7 @@ void main() {
 				return findOffPaletteColors(buf, palette);
 			},
 			destroy() {
+				rendererDestroyed = true;
 				cancelAnimationFrame(rafId);
 				particleLayer.dispose();
 				paletteCheckPass?.dispose();
@@ -10668,7 +10713,7 @@ void main() {
 	*/
 	function exportDungeonMap(dungeon, options) {
 		return {
-			version: "1.0.20",
+			version: "1.0.21",
 			exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...options.meta !== void 0 ? { meta: options.meta } : {},
 			generatorOptions: options.generatorOptions,

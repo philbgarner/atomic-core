@@ -34,6 +34,7 @@ import {
 } from "./basicLighting";
 import type { FaceTileSpec, DirectionFaceMap } from "./tileAtlas";
 import { resolveTile } from "./tileAtlas";
+import { paintRotation, addRotation } from "./faceRotation";
 export type { FaceTileSpec, DirectionFaceMap } from "./tileAtlas";
 import type { PackedAtlas, UvRect } from "./textureLoader";
 import { spriteToUvRect } from "./textureLoader";
@@ -1417,6 +1418,15 @@ export function createDungeonRenderer(
   let skyPanelMesh: THREE.InstancedMesh | null = null;
   let ceilingPanelMesh: THREE.InstancedMesh | null = null;
   let dungeonBuilt = false;
+  // Per-cell texture rotations the current base meshes were built with, packed
+  // as floor | wall << 2 | ceil << 4. Only non-zero entries are stored.
+  // onCellPaint compares against this to decide whether a rebuild is needed.
+  let builtRotations = new Map<string, number>();
+  // A rotation-driven rebuild queued by onCellPaint. Many paint() calls in one
+  // synchronous batch coalesce into one rebuild on the next microtask; any
+  // build in between (e.g. the host calling rebuild()) cancels it.
+  let rotationRebuildQueued = false;
+  let rendererDestroyed = false;
 
   // Parallel cell-index arrays: entry i gives the grid cell for instance i.
   // Rebuilt whenever buildDungeon runs.
@@ -1823,6 +1833,7 @@ export function createDungeonRenderer(
     const outputs = game.dungeon.outputs;
     if (!outputs) return;
     dungeonBuilt = true;
+    rotationRebuildQueued = false;
 
     // Push the ceilingHeightOffset texture into floor/skirt materials so the
     // shader can gate sky tinting to open-sky cells only (raw byte 0 = sentinel).
@@ -1863,6 +1874,22 @@ export function createDungeonRenderer(
       return map?.[dir] ?? { tile: fallbackId, rotation: 0 };
     }
 
+    // Per-cell texture rotations from surface paint (floorRotation /
+    // wallRotation / ceilRotation). Read by the base floor, ceiling and wall
+    // faces only; skirts and sky/ceiling panels stay upright.
+    const paintMap = game.dungeon.paintMap;
+    builtRotations = new Map();
+    for (const [key, p] of paintMap) {
+      const packed =
+        paintRotation(p, "floor") |
+        (paintRotation(p, "wall") << 2) |
+        (paintRotation(p, "ceil") << 4);
+      if (packed !== 0) builtRotations.set(key, packed);
+    }
+    function cellPaint(cx: number, cz: number) {
+      return paintMap.get(`${cx},${cz}`);
+    }
+
     floorCellMap = [];
     ceilCellMap = [];
     wallCellMap = [];
@@ -1893,6 +1920,8 @@ export function createDungeonRenderer(
     const ceilEdgesAo: number[] = [];
     // XZ outward normals per wall instance: [nx, nz] pairs.
     const wallNormals: number[] = [];
+    const floorRots: number[] = [];
+    const ceilRots: number[] = [];
     const wallRots: number[] = [];
     const floorEdgeRots: number[] = [];
     const ceilEdgeRots: number[] = [];
@@ -1972,6 +2001,7 @@ export function createDungeonRenderer(
             makeFaceMatrix(wx, fvo, wz, -HALF_PI, 0, 0, tileSize, tileSize),
           );
           floorRects.push(getUvRect(floorId));
+          floorRots.push(paintRotation(cellPaint(cx, cz), "floor"));
           //floorOffsets.push(0);//fvo);	we don't need this. why did it exist? we can send fvo with the mesh and then it works with raycasting correctly???
           floorCellMap.push({ cx, cz });
           if (aoEnabled) {
@@ -2015,6 +2045,7 @@ export function createDungeonRenderer(
             ),
           );
           ceilRects.push(getUvRect(ceilId));
+          ceilRots.push(paintRotation(cellPaint(cx, cz), "ceil"));
           //ceilOffsets.push(cvo); not needed. push cvo thru with the mesh instead so raycasting works
           ceilCellMap.push({ cx, cz });
           if (aoEnabled) {
@@ -2045,7 +2076,12 @@ export function createDungeonRenderer(
             ),
           );
           wallRects.push(getUvRect(resolveTile(s.tile, resolver)));
-          wallRots.push(s.rotation ?? 0);
+          wallRots.push(
+            addRotation(
+              s.rotation ?? 0,
+              paintRotation(cellPaint(cx, cz - 1), "wall"),
+            ),
+          );
           wallNormals.push(0, 1); // north wall faces south (+Z)
           wallCellMap.push({ cx, cz: cz - 1 }); // solid cell to the north
           if (aoEnabled) {
@@ -2073,7 +2109,12 @@ export function createDungeonRenderer(
             ),
           );
           wallRects.push(getUvRect(resolveTile(s.tile, resolver)));
-          wallRots.push(s.rotation ?? 0);
+          wallRots.push(
+            addRotation(
+              s.rotation ?? 0,
+              paintRotation(cellPaint(cx, cz + 1), "wall"),
+            ),
+          );
           wallNormals.push(0, -1); // south wall faces north (-Z)
           wallCellMap.push({ cx, cz: cz + 1 }); // solid cell to the south
           if (aoEnabled) {
@@ -2099,7 +2140,12 @@ export function createDungeonRenderer(
             ),
           );
           wallRects.push(getUvRect(resolveTile(s.tile, resolver)));
-          wallRots.push(s.rotation ?? 0);
+          wallRots.push(
+            addRotation(
+              s.rotation ?? 0,
+              paintRotation(cellPaint(cx - 1, cz), "wall"),
+            ),
+          );
           wallNormals.push(1, 0); // west wall faces east (+X)
           wallCellMap.push({ cx: cx - 1, cz }); // solid cell to the west
           if (aoEnabled) {
@@ -2125,7 +2171,12 @@ export function createDungeonRenderer(
             ),
           );
           wallRects.push(getUvRect(resolveTile(s.tile, resolver)));
-          wallRots.push(s.rotation ?? 0);
+          wallRots.push(
+            addRotation(
+              s.rotation ?? 0,
+              paintRotation(cellPaint(cx + 1, cz), "wall"),
+            ),
+          );
           wallNormals.push(-1, 0); // east wall faces west (-X)
           wallCellMap.push({ cx: cx + 1, cz }); // solid cell to the east
           if (aoEnabled) {
@@ -2537,7 +2588,7 @@ export function createDungeonRenderer(
       floorMat,
       !!packedAtlas,
       undefined /*new Float32Array(floorOffsets)*/,
-      undefined,
+      floorRots,
       undefined,
       floorCX,
       floorCZ,
@@ -2552,7 +2603,7 @@ export function createDungeonRenderer(
       ceilMat,
       !!packedAtlas,
       undefined /*new Float32Array(ceilOffsets)*/,
-      undefined,
+      ceilRots,
       undefined,
       ceilCX,
       ceilCZ,
@@ -3461,8 +3512,30 @@ export function createDungeonRenderer(
     floorSkirtBase?: (string | null)[];
     skyPanels?: (string | null)[];
     ceilingPanels?: (string | null)[];
+    floorRotation?: number;
+    wallRotation?: number;
+    ceilRotation?: number;
   }) {
     updateOverlayCell(e.x, e.z, e);
+    // A rotation lives in the base mesh instances, not the overlay texture,
+    // so a changed rotation needs a mesh rebuild. Before the first build there
+    // is nothing to rebuild: buildDungeon reads the paint map itself.
+    if (!dungeonBuilt) return;
+    const built = builtRotations.get(`${e.x},${e.z}`) ?? 0;
+    const changed =
+      (e.floorRotation !== undefined &&
+        (e.floorRotation & 3) !== (built & 3)) ||
+      (e.wallRotation !== undefined &&
+        (e.wallRotation & 3) !== ((built >> 2) & 3)) ||
+      (e.ceilRotation !== undefined &&
+        (e.ceilRotation & 3) !== ((built >> 4) & 3));
+    if (!changed || rotationRebuildQueued) return;
+    rotationRebuildQueued = true;
+    queueMicrotask(() => {
+      if (!rotationRebuildQueued || rendererDestroyed) return;
+      rotationRebuildQueued = false;
+      doRebuild();
+    });
   }
   function onCellSolidChanged(_e: { x: number; z: number }) {
     doRebuild();
@@ -3854,6 +3927,7 @@ export function createDungeonRenderer(
       return findOffPaletteColors(buf, palette);
     },
     destroy() {
+      rendererDestroyed = true;
       cancelAnimationFrame(rafId);
       particleLayer.dispose();
       paletteCheckPass?.dispose();

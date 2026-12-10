@@ -62,6 +62,7 @@ import {
 import type { HiddenPassage, ObjectPlacement } from "../entities/types";
 import type { EntityBase } from "../entities/types";
 import type { SpriteMap } from "../rendering/billboardSprites";
+import type { FaceRotation } from "../rendering/tileAtlas";
 import type { DoorRecord } from "../dungeon/doors";
 import { createPlayerHandle } from "./player";
 import type { PlayerHandle, PlayerState } from "./player";
@@ -273,8 +274,20 @@ export type DungeonHandle = {
 	 * Returns `null` if the dungeon has not been generated yet or the coordinates are out of bounds.
 	 */
 	getCell(x: number, z: number): CellData | null;
-	/** Apply per-surface overlay tile names to a cell. */
+	/**
+	 * Apply per-surface overlay tile names and/or texture rotations to a cell.
+	 * Keys in `layers` are shallow-merged into the cell's existing paint (keys
+	 * you omit keep their value). A cell may be painted with only a rotation
+	 * (`floorRotation`, `wallRotation`, `ceilRotation`) and no tile arrays.
+	 * Emits `'cell-paint'` with the keys you passed. Tile-only changes update
+	 * the overlay texture in place; a changed rotation rebuilds the dungeon meshes.
+	 */
 	paint(x: number, z: number, layers: SurfacePaintTarget): void;
+	/**
+	 * Remove all paint from a cell, including any rotations. Emits
+	 * `'cell-paint'` with every tile array empty and every rotation 0; the
+	 * renderer rebuilds the meshes if the cell had a rotation.
+	 */
 	unpaint(x: number, z: number): void;
 	/** Read-only view of the current per-cell surface paint map. Keys are "x,z" strings. */
 	readonly paintMap: ReadonlyMap<string, SurfacePaintTarget>;
@@ -764,6 +777,32 @@ export type SurfacePaintTarget = {
 	skyPanels?: (string | null)[];
 	/** Tile names for ceiling panels hanging below the ceiling. Index 0 = immediately below the ceiling. Null entries use default. */
 	ceilingPanels?: (string | null)[];
+	/**
+	 * Turn this cell's floor texture by quarter turns, counter-clockwise as seen
+	 * looking at the face (the same convention as `FaceTileSpec.rotation`).
+	 * Turns the whole floor stack of the base floor face: base tile, `floor`
+	 * overlays and the level's base texture. Floor skirts (step faces) stay
+	 * upright. Values outside 0–3 are masked with `& 3`; absent = 0.
+	 *
+	 * Changing it through `dungeon.paint()` / `dungeon.unpaint()` rebuilds the
+	 * dungeon meshes (not just the overlay texture), so avoid changing it every frame.
+	 */
+	floorRotation?: FaceRotation;
+	/**
+	 * Turn this solid cell's wall texture by quarter turns, counter-clockwise as
+	 * seen looking at the face. Applies to every base wall face that belongs to
+	 * this solid cell (all four sides) and is added to any per-direction
+	 * `wallTiles` rotation. Only read from solid cells. Wall skirts stay upright.
+	 * Changing it rebuilds the dungeon meshes, like `floorRotation`.
+	 */
+	wallRotation?: FaceRotation;
+	/**
+	 * Turn this cell's ceiling texture by quarter turns, counter-clockwise as
+	 * seen looking at the face. Turns the base ceiling face and its `ceil`
+	 * overlays. Ceiling skirts, sky panels and ceiling panels stay upright.
+	 * Changing it rebuilds the dungeon meshes, like `floorRotation`.
+	 */
+	ceilRotation?: FaceRotation;
 };
 
 type SurfacePainterCallback = (ctx: {
@@ -1558,6 +1597,9 @@ function makeDungeonHandle(internal: GameInternal): DungeonHandle {
 				floorSkirtBase: [],
 				skyPanels: [],
 				ceilingPanels: [],
+				floorRotation: 0,
+				wallRotation: 0,
+				ceilRotation: 0,
 			});
 		},
 

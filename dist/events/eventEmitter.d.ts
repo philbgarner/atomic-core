@@ -1,5 +1,6 @@
 import { DoorRecord } from '../dungeon/doors';
 import { ObjectPlacement } from '../entities/types';
+import { FaceRotation } from '../rendering/tileAtlas';
 /** Minimal entity shape used in event payloads. Full entity types live in Phase 4. */
 export interface EventEntity {
     id: string;
@@ -92,7 +93,10 @@ export interface GameEventMap {
     /**
      * A cell's surface paint changed. Each surface key holds the new overlay
      * tile-name array for that surface (absent = unchanged, empty = unpainted).
-     * Emitted by `dungeon.paint()` and `dungeon.unpaint()`.
+     * `floorRotation` / `wallRotation` / `ceilRotation` hold the new quarter-turn
+     * rotation (counter-clockwise, 0–3) when it was set (absent = unchanged).
+     * Emitted by `dungeon.paint()` and `dungeon.unpaint()`; `unpaint()` sends
+     * every array empty and every rotation 0.
      */
     'cell-paint': {
         x: number;
@@ -104,6 +108,9 @@ export interface GameEventMap {
         floorSkirtBase?: (string | null)[];
         skyPanels?: (string | null)[];
         ceilingPanels?: (string | null)[];
+        floorRotation?: FaceRotation;
+        wallRotation?: FaceRotation;
+        ceilRotation?: FaceRotation;
     };
     /**
      * A cell's solid flag changed via `dungeon.set()`. The renderer listens to
