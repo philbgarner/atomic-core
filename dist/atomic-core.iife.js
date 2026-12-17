@@ -5483,6 +5483,12 @@ uniform float uSurfaceLight;
 uniform float uWallLightMin;
 uniform float uWallLightMax;
 
+// 1 = this material's faces are seen from both sides (a door pane): the
+// palette-band light cell is taken on whichever side of each face the camera
+// is on, by flipping the face normal per instance when the camera is behind it.
+// 0 (default) = always the normal's side (walls; their backs are culled).
+uniform float uLightFromViewSide;
+
 // ── Varyings ──────────────────────────────────────────────────────────────────
 varying vec2  vAtlasUv;     // Final atlas UV after rect mapping + rotation
 varying vec2  vTileOrigin;  // Top-left corner of the atlas tile rect (for clamping)
@@ -5562,8 +5568,16 @@ void main() {
   // gives the open cell the face is seen (and lit) from. Floors/ceilings have
   // a zero normal and use their own cell. Walls read the wall-face level (G),
   // which includes PaletteBandsOptions.wallDistanceOffset.
+  // A two-sided face (uLightFromViewSide) seen from behind is lit from the
+  // cell on the camera's side instead. Decided per instance (from the face's
+  // centre), so every vertex of one face reads the same cell.
+  vec2 lightN = aCellFace.zw;
+  if (uLightFromViewSide > 0.5) {
+    vec3 faceCentre = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+    if (dot(cameraPosition.xz - faceCentre.xz, lightN) < 0.0) lightN = -lightN;
+  }
   vTileId  = aTileId;
-  vLightUv = (aCellFace.xy + aCellFace.zw + 0.5) / uLightGridSize;
+  vLightUv = (aCellFace.xy + lightN + 0.5) / uLightGridSize;
   vIsWall  = (aCellFace.z != 0.0 || aCellFace.w != 0.0) ? 1.0 : 0.0;
 
   gl_Position = projectionMatrix * eyePos;
@@ -5887,7 +5901,8 @@ void main() {
 			uLightLevel: { value: params.lightLevel ?? defaultTex },
 			uLightGridSize: { value: params.lightGridSize ?? new three.Vector2(1, 1) },
 			uVariantLookup: { value: params.variantLookup ?? defaultTex },
-			uLevelCount: { value: params.levelCount ?? 1 }
+			uLevelCount: { value: params.levelCount ?? 1 },
+			uLightFromViewSide: { value: params.lightFromViewSide ? 1 : 0 }
 		};
 	}
 	/** Returns a 1×1 transparent black DataTexture used as a no-op default. */
@@ -8142,9 +8157,14 @@ void main() {
 			applyPaletteToMaterial(mat);
 			return mat;
 		}
-		function makeAtlasMaterialDoubleSide(surfaceLight = 1) {
+		/**
+		* A two-sided atlas material. `lightFromViewSide` (door panes) takes the
+		* palette-band light cell on the side of each face the camera is on.
+		*/
+		function makeAtlasMaterialDoubleSide(surfaceLight = 1, lightFromViewSide = false) {
 			const mat = makeAtlasMaterial(surfaceLight);
 			mat.side = three.DoubleSide;
+			if (lightFromViewSide) mat.uniforms["uLightFromViewSide"].value = 1;
 			return mat;
 		}
 		const floorMat = packedAtlas ? makeAtlasMaterial(floorLight, skyPanelLightColor, true) : new three.MeshStandardMaterial({ color: 5592422 });
@@ -8874,7 +8894,7 @@ void main() {
 					resolver,
 					isSolid: isSolidForDoors,
 					createFrameMaterial: () => makeAtlasMaterial(-1),
-					createPaneMaterial: () => makeAtlasMaterialDoubleSide(-1)
+					createPaneMaterial: () => makeAtlasMaterialDoubleSide(-1, true)
 				}));
 			}
 		}
@@ -10711,7 +10731,7 @@ void main() {
 	*/
 	function exportDungeonMap(dungeon, options) {
 		return {
-			version: "1.0.21",
+			version: "1.0.22",
 			exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...options.meta !== void 0 ? { meta: options.meta } : {},
 			generatorOptions: options.generatorOptions,
