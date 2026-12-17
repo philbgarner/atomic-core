@@ -1363,11 +1363,17 @@ export function createDungeonRenderer(
     return mat;
   }
 
+  /**
+   * A two-sided atlas material. `lightFromViewSide` (door panes) takes the
+   * palette-band light cell on the side of each face the camera is on.
+   */
   function makeAtlasMaterialDoubleSide(
     surfaceLight = 1.0,
+    lightFromViewSide = false,
   ): THREE.ShaderMaterial {
     const mat = makeAtlasMaterial(surfaceLight);
     mat.side = THREE.DoubleSide;
+    if (lightFromViewSide) mat.uniforms["uLightFromViewSide"]!.value = 1.0;
     return mat;
   }
 
@@ -2845,7 +2851,8 @@ export function createDungeonRenderer(
           resolver,
           isSolid: isSolidForDoors,
           createFrameMaterial: () => makeAtlasMaterial(-1.0),
-          createPaneMaterial: () => makeAtlasMaterialDoubleSide(-1.0),
+          // The pane is one two-sided plane: light it from the side it's seen from.
+          createPaneMaterial: () => makeAtlasMaterialDoubleSide(-1.0, true),
         }),
       );
     }

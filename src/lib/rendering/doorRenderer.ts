@@ -11,7 +11,10 @@
 // geometry uses (via the createFrameMaterial/createPaneMaterial factories
 // supplied by dungeonRenderer.ts), so lighting, baked AO, and fog match
 // adjacent wall faces exactly — unlike a hand-built billboard, which uses a
-// simplified ambient+point-light-only shader.
+// simplified ambient+point-light-only shader. In 'paletteBands' lighting each
+// frame takes its light level from the cell on its own side; the pane's
+// material sets lightFromViewSide, so it reads the cell on whichever side the
+// camera is on (seen from side A it would otherwise read side B's cell).
 //
 // See dungeon/doors.ts for the DoorRecord/DoorVisual data model and the pure
 // slide-progress math (computeDoorProgress).

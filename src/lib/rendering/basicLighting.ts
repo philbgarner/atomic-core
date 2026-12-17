@@ -119,6 +119,12 @@ uniform float uSurfaceLight;
 uniform float uWallLightMin;
 uniform float uWallLightMax;
 
+// 1 = this material's faces are seen from both sides (a door pane): the
+// palette-band light cell is taken on whichever side of each face the camera
+// is on, by flipping the face normal per instance when the camera is behind it.
+// 0 (default) = always the normal's side (walls; their backs are culled).
+uniform float uLightFromViewSide;
+
 // ── Varyings ──────────────────────────────────────────────────────────────────
 varying vec2  vAtlasUv;     // Final atlas UV after rect mapping + rotation
 varying vec2  vTileOrigin;  // Top-left corner of the atlas tile rect (for clamping)
@@ -198,8 +204,16 @@ void main() {
   // gives the open cell the face is seen (and lit) from. Floors/ceilings have
   // a zero normal and use their own cell. Walls read the wall-face level (G),
   // which includes PaletteBandsOptions.wallDistanceOffset.
+  // A two-sided face (uLightFromViewSide) seen from behind is lit from the
+  // cell on the camera's side instead. Decided per instance (from the face's
+  // centre), so every vertex of one face reads the same cell.
+  vec2 lightN = aCellFace.zw;
+  if (uLightFromViewSide > 0.5) {
+    vec3 faceCentre = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+    if (dot(cameraPosition.xz - faceCentre.xz, lightN) < 0.0) lightN = -lightN;
+  }
   vTileId  = aTileId;
-  vLightUv = (aCellFace.xy + aCellFace.zw + 0.5) / uLightGridSize;
+  vLightUv = (aCellFace.xy + lightN + 0.5) / uLightGridSize;
   vIsWall  = (aCellFace.z != 0.0 || aCellFace.w != 0.0) ? 1.0 : 0.0;
 
   gl_Position = projectionMatrix * eyePos;
@@ -620,6 +634,12 @@ export function makeBasicAtlasUniforms(params: {
   variantLookup?: THREE.Texture;
   /** Number of lit palette-band levels. Default: 1. */
   levelCount?: number;
+  /**
+   * For two-sided faces (door panes): take the 'paletteBands' light cell on
+   * whichever side of each face the camera is on, instead of always the side
+   * its normal points to. Default: `false`.
+   */
+  lightFromViewSide?: boolean;
 }): Record<string, { value: unknown }> {
   const defaultTex = makeSinglePixelTex();
   return {
@@ -646,6 +666,7 @@ export function makeBasicAtlasUniforms(params: {
     uLightGridSize:     { value: params.lightGridSize ?? new THREE.Vector2(1, 1) },
     uVariantLookup:     { value: params.variantLookup ?? defaultTex },
     uLevelCount:        { value: params.levelCount ?? 1 },
+    uLightFromViewSide: { value: params.lightFromViewSide ? 1.0 : 0.0 },
   };
 }
 
