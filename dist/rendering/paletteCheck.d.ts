@@ -11,8 +11,11 @@
  * conversion happens anywhere on the way).
  */
 import * as THREE from "three";
-/** Most palette colours the pass can test against (fixed shader array size). */
-export declare const PALETTE_CHECK_MAX_COLORS = 64;
+/**
+ * Most palette colours the pass can test against (the width of the 256×1
+ * palette data texture the shader reads).
+ */
+export declare const PALETTE_CHECK_MAX_COLORS = 256;
 /** Settings for the palette check pass. See `DungeonRendererOptions.paletteCheck`. */
 export type PaletteCheckOptions = {
     /**
@@ -49,9 +52,9 @@ export type PaletteCheckPass = {
      * texture to `width`×`height` (drawing-buffer pixels) when needed.
      */
     apply(renderer: THREE.WebGLRenderer, width: number, height: number): void;
-    /** Replace the palette and tolerance (uniform update only, no rebuild). */
+    /** Replace the palette and tolerance (texture and uniform update only, no rebuild). */
     setPalette(colors: [number, number, number][], tolerance: number): void;
-    /** Release the texture, material and geometry. */
+    /** Release the textures, material and geometry. */
     dispose(): void;
 };
 /**

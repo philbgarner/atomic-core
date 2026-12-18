@@ -12,6 +12,8 @@ export type { ThemeDef, ThemeSelector } from './dungeon/themes';
 export type { DungeonRendererOptions, DungeonRenderer, CellInfo, FaceTileSpec, DirectionFaceMap, LayerTarget, LayerFaceResult, LayerSpec, LayerHandle, SpriteMap, SkyboxFaces, SkyboxOptions, CameraMode, CameraOffset, CameraTarget } from './rendering/dungeonRenderer';
 export { loadSkybox } from './rendering/skybox';
 export type { SpriteLayer, AngleOverride, AngleKey } from './rendering/billboardSprites';
+export { registerBillboardEffect, hasBillboardEffect, BILLBOARD_EFFECT_MAX_MARGIN } from './rendering/billboardEffects';
+export type { BillboardEffectDef, BillboardEffectParamKind } from './rendering/billboardEffects';
 export { resolvePaletteBands, bandsFromFog, buildVariantTable, variantFor, computeLightLevels, findOffPaletteColors, DEFAULT_VARIANT_PATTERN, DEFAULT_PALETTE_LEVELS } from './rendering/paletteBands';
 export type { LightingMode, LightDistanceMetric, LightSource, PaletteBandsOptions, ResolvedPaletteBands, PaletteCheckResult } from './rendering/paletteBands';
 export type { BillboardPalette, BillboardPlacementOffset } from './rendering/billboardSprites';
@@ -37,7 +39,7 @@ export { exportDungeonMap, dungeonMapToJson, importDungeonMap, dungeonMapFromJso
 export type { DungeonMapFile, DungeonMapMeta, SerializedRendererOptions, ExportOptions, ImportResult } from './dungeon/mapFile';
 export { setFloorSkirtTiles, setCeilSkirtTiles, setSkyPanelCount, setCeilingPanelCount, setFloorHeightOffset, setCeilingHeightOffset } from './dungeon/bsp';
 export { IS_WALKABLE, IS_BLOCKED, IS_LIGHT_PASSABLE, buildColliderFlags, colliderFlagsFromSolid, isWalkableCell, isBlockedCell, isLightPassableCell } from './dungeon/colliderFlags';
-export type { EntityBase, HiddenPassage, ObjectPlacement } from './entities/types';
+export type { EntityBase, HiddenPassage, ObjectPlacement, BillboardEffect } from './entities/types';
 export type { Item, InventorySlot } from './entities/inventory';
 export type { TurnAction, TurnActionKind } from './turn/types';
 export { makeRng } from './utils/rng';

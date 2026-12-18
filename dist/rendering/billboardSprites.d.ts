@@ -1,4 +1,4 @@
-import { EntityBase } from '../entities/types';
+import { BillboardEffect, EntityBase } from '../entities/types';
 import { PackedAtlas } from './textureLoader';
 import * as THREE from "three";
 export type AngleKey = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
@@ -99,13 +99,24 @@ export interface BillboardPlacementOffset {
      * `entity.flipX` when set. Read every frame, like the offsets above.
      */
     flipX?: boolean;
+    /**
+     * Ordered effect stack (see `registerBillboardEffect()`), read every
+     * frame. Changing the list of types swaps the layer shader program.
+     */
+    effects?: BillboardEffect[];
+    /** `"#rrggbb"` multiply tint applied before the effect stack. */
+    tint?: string;
+    /** Tint strength 0..1, default 1. */
+    tintStrength?: number;
 }
 export interface BillboardHandle {
     /**
      * Update position, orientation, and angle-variant uniforms each frame.
-     * `placement` (object billboards) shifts and scales the whole sprite.
+     * `placement` (object billboards) shifts and scales the whole sprite and
+     * carries its tint and effect stack. `effectTimeMs` is the effect clock
+     * (default `performance.now()`), exposed to effects as `$time` seconds.
      */
-    update(entity: EntityBase, cameraYaw: number, tileSize: number, ceilingH: number, floorY: number, placement?: BillboardPlacementOffset): void;
+    update(entity: EntityBase, cameraYaw: number, tileSize: number, ceilingH: number, floorY: number, placement?: BillboardPlacementOffset, effectTimeMs?: number): void;
     /** Show or hide all meshes in this billboard without disposing GPU resources. */
     setVisible(visible: boolean): void;
     /** Remove meshes from scene and dispose GPU resources. */

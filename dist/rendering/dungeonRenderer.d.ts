@@ -330,6 +330,13 @@ export type DungeonRendererOptions = {
      * {@link PaletteCheckOptions}).
      */
     paletteCheck?: PaletteCheckOptions | null;
+    /**
+     * Clock for billboard effect stacks (`ObjectPlacement.effects`), in
+     * milliseconds; exposed to effect GLSL as `$time` seconds. Read once per
+     * frame. Pass a pausable clock to freeze animated effects. Default
+     * `performance.now`.
+     */
+    effectClock?: () => number;
 };
 /** Which class of dungeon geometry a layer targets. */
 export type LayerTarget = "floor" | "ceil" | "wall" | "floorSkirt" | "ceilSkirt";
@@ -674,13 +681,13 @@ export type DungeonRenderer = {
     /**
      * Turn the palette check pass on, update it, or (with `null`) turn it off.
      * While on, every final screen pixel whose colour isn't in `palette` (CSS
-     * colour strings or `0xRRGGBB` numbers, 1-64 entries) is drawn magenta
+     * colour strings or `0xRRGGBB` numbers, 1-256 entries) is drawn magenta
      * (`#ff00ff`). `tolerance` (default `0`, exact match) is how many 0-255
      * steps any one channel may differ from a palette colour; it is rounded and
      * clamped to 0-255. `overlayScene` is drawn after the pass and is never
      * checked. Turning it off releases the pass's GPU resources, so an
-     * unchecked frame costs nothing extra; updating while on only changes
-     * uniforms. Throws an `Error` for an invalid palette (the current setting
+     * unchecked frame costs nothing extra; updating while on only rewrites the
+     * palette texture and uniforms. Throws an `Error` for an invalid palette (the current setting
      * is left unchanged). See {@link PaletteCheckOptions}.
      */
     setPaletteCheck(palette: (string | number)[] | null, tolerance?: number): void;

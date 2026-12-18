@@ -6210,21 +6210,97 @@ void main() {
 		}
 	}
 	//#endregion
-	//#region src/lib/rendering/billboardSprites.ts
-	var BILLBOARD_VERT = `
-varying vec2 vUv;
-varying float vFogDist;
-varying vec3 vViewPos;
-
-void main() {
-  vUv = uv;
-  vec4 eyePos = modelViewMatrix * vec4(position, 1.0);
-  vFogDist = length(eyePos.xyz);
-  vViewPos = eyePos.xyz;
-  gl_Position = projectionMatrix * eyePos;
-}
-`;
-	var BILLBOARD_FRAG = `
+	//#region src/lib/rendering/billboardEffects.ts
+	var registry$1 = /* @__PURE__ */ new Map();
+	var versionCounter = 0;
+	var warnedTypes = /* @__PURE__ */ new Set();
+	var PARAM_NAME_RE = /^[A-Za-z][A-Za-z0-9]*$/;
+	var PARAM_TOKEN_RE = /\$param\(\s*([A-Za-z0-9_]+)\s*\)/g;
+	/** Largest quad margin, in sprite pixels, any stack may request. */
+	var BILLBOARD_EFFECT_MAX_MARGIN = 64;
+	/**
+	* Register (or replace) a billboard effect type. Returns a function that
+	* unregisters it (only if this registration is still the current one).
+	* Throws on an invalid param name or a `$param()` token naming an
+	* undeclared param.
+	*/
+	function registerBillboardEffect(type, def) {
+		if (typeof type !== "string" || type.length === 0) throw new Error("registerBillboardEffect: type must be a non-empty string");
+		if (!def || typeof def.glsl !== "string" || typeof def.params !== "object") throw new Error(`registerBillboardEffect(${type}): def needs params and glsl`);
+		for (const [name, kind] of Object.entries(def.params)) {
+			if (!PARAM_NAME_RE.test(name)) throw new Error(`registerBillboardEffect(${type}): bad param name "${name}"`);
+			if (kind !== "float" && kind !== "vec3") throw new Error(`registerBillboardEffect(${type}): param "${name}" kind must be "float" or "vec3"`);
+		}
+		for (const m of def.glsl.matchAll(PARAM_TOKEN_RE)) {
+			const name = m[1];
+			if (!Object.prototype.hasOwnProperty.call(def.params, name)) throw new Error(`registerBillboardEffect(${type}): $param(${name}) is not declared in params`);
+		}
+		const entry = {
+			def,
+			version: ++versionCounter
+		};
+		registry$1.set(type, entry);
+		warnedTypes.delete(type);
+		return () => {
+			if (registry$1.get(type) === entry) {
+				registry$1.delete(type);
+				versionCounter++;
+			}
+		};
+	}
+	/** True when `type` is currently registered. */
+	function hasBillboardEffect(type) {
+		return registry$1.has(type);
+	}
+	/**
+	* Resolve a placement's stack against the registry. Unknown types are
+	* skipped with one console warning per type. `signature` changes whenever
+	* the compiled program would (type order or a re-registration).
+	*/
+	function resolveBillboardEffects(effects) {
+		if (!effects || effects.length === 0) return {
+			stages: [],
+			signature: ""
+		};
+		const stages = [];
+		const parts = [];
+		for (const effect of effects) {
+			if (!effect || typeof effect.type !== "string") continue;
+			const reg = registry$1.get(effect.type);
+			if (!reg) {
+				if (!warnedTypes.has(effect.type)) {
+					warnedTypes.add(effect.type);
+					console.warn(`[atomic-core] unknown billboard effect type "${effect.type}" skipped`);
+				}
+				continue;
+			}
+			stages.push({
+				effect,
+				def: reg.def
+			});
+			parts.push(`${effect.type}#${reg.version}`);
+		}
+		return {
+			stages,
+			signature: parts.join("|")
+		};
+	}
+	/** Largest margin (sprite pixels) over the enabled stages, clamped to 0..64. */
+	function billboardEffectMargin(stages) {
+		let m = 0;
+		for (const { effect, def } of stages) {
+			if (effect.enabled === false || !def.margin) continue;
+			const v = def.margin(effect.params ?? {});
+			if (Number.isFinite(v) && v > m) m = v;
+		}
+		return Math.min(m, 64);
+	}
+	/** Uniform name for stage `i` (1-based) param `name`. */
+	function billboardEffectUniform(i, name) {
+		return `uFx${i}_${name}`;
+	}
+	/** Shared head of every billboard fragment shader (uniforms, Fx, stage0). */
+	var FRAG_HEAD = `
 #include <common>
 #include <lights_pars_begin>
 
@@ -6241,14 +6317,54 @@ uniform float uFogFar;
 uniform float uPaletteMode;
 // 'paletteBands' lighting: 1 = sprite stands in a dark cell → flat uFogColor silhouette.
 uniform float uDark;
+// Per-placement tint: mix(base, base * uTint, uTintStrength).
+uniform vec3 uTint;
+uniform float uTintStrength;
+// Quad growth for effect margins: tile uv = (vUv - 0.5) * uPadScale + 0.5.
+uniform vec2 uPadScale;
+// One sprite pixel in tile uv.
+uniform vec2 uTexel;
+// Effect clock, seconds.
+uniform float uFxTime;
 
 varying vec2 vUv;
 varying float vFogDist;
 varying vec3 vViewPos;
 
+struct Fx { vec4 c; float e; };
+
+float fxHash11(float p) {
+  p = fract(p * 0.1031);
+  p *= p + 33.33;
+  p *= p + p;
+  return fract(p);
+}
+
+float fxHash21(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+// Atlas texel at tile-space uv; transparent outside 0..1, clamped half a texel
+// inside the tile's rect so neighbouring atlas sprites never bleed in.
+Fx stage0(vec2 uv) {
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+    return Fx(vec4(0.0), 0.0);
+  }
+  vec2 h = uTexel * 0.5;
+  vec2 cuv = clamp(uv, h, vec2(1.0) - h);
+  vec4 col = texture2D(uAtlas, vec2(uUvX + cuv.x * uUvW, uUvY + cuv.y * uUvH));
+  col.rgb = mix(col.rgb, col.rgb * uTint, uTintStrength);
+  return Fx(col, 0.0);
+}
+`;
+	function frag_main(last) {
+		return `
 void main() {
-  vec2 atlasUv = vec2(uUvX + vUv.x * uUvW, uUvY + vUv.y * uUvH);
-  vec4 color = texture2D(uAtlas, atlasUv);
+  vec2 uv = (vUv - 0.5) * uPadScale + 0.5;
+  Fx fx = stage${last}(uv);
+  vec4 color = fx.c;
   if (color.a < 0.01) discard;
 
   if (uPaletteMode > 0.5) {
@@ -6267,12 +6383,68 @@ void main() {
       lightAccum += pointLights[i].color * atten;
     }
   #endif
-  color.rgb *= lightAccum;
+  vec3 rgb = mix(color.rgb * lightAccum, color.rgb, clamp(fx.e, 0.0, 1.0));
 
   float fogFactor = smoothstep(uFogNear, uFogFar, vFogDist);
-  gl_FragColor = vec4(mix(color.rgb, uFogColor, fogFactor), color.a * uOpacity);
+  gl_FragColor = vec4(mix(rgb, uFogColor, fogFactor), color.a * uOpacity);
 }
 `;
+	}
+	/**
+	* Build the billboard fragment shader for an ordered list of resolved
+	* stages. With no stages it draws the plain (tinted) sprite.
+	*/
+	function composeBillboardFragment(stages) {
+		const parts = [FRAG_HEAD];
+		stages.forEach(({ def }, idx) => {
+			const i = idx + 1;
+			const decls = [`uniform float ${billboardEffectUniform(i, "on")};`];
+			for (const [name, kind] of Object.entries(def.params)) decls.push(`uniform ${kind} ${billboardEffectUniform(i, name)};`);
+			const body = def.glsl.replace(/\$prev\(/g, `stage${i - 1}(`).replace(PARAM_TOKEN_RE, (_m, name) => billboardEffectUniform(i, name)).replace(/\$time\b/g, "uFxTime").replace(/\$texel\b/g, "uTexel");
+			parts.push(`${decls.join("\n")}\nFx stage${i}_body(vec2 uv) {\n${body}\n}\nFx stage${i}(vec2 uv) {\n  if (${billboardEffectUniform(i, "on")} < 0.5) return stage${i - 1}(uv);\n  return stage${i}_body(uv);\n}\n`);
+		});
+		parts.push(frag_main(stages.length));
+		return parts.join("\n");
+	}
+	/** Parse "#rgb"/"#rrggbb" into 0..1 rgb; `null` when invalid. */
+	function parseTintHex(hex) {
+		if (typeof hex !== "string") return null;
+		let m = /^#?([0-9a-fA-F]{6})$/.exec(hex);
+		let h;
+		if (m) h = m[1];
+		else {
+			m = /^#?([0-9a-fA-F]{3})$/.exec(hex);
+			if (!m) return null;
+			h = m[1].split("").map((c) => c + c).join("");
+		}
+		const n = parseInt(h, 16);
+		return [
+			(n >> 16 & 255) / 255,
+			(n >> 8 & 255) / 255,
+			(n & 255) / 255
+		];
+	}
+	//#endregion
+	//#region src/lib/rendering/billboardSprites.ts
+	var BILLBOARD_VERT = `
+varying vec2 vUv;
+varying float vFogDist;
+varying vec3 vViewPos;
+
+void main() {
+  vUv = uv;
+  vec4 eyePos = modelViewMatrix * vec4(position, 1.0);
+  vFogDist = length(eyePos.xyz);
+  vViewPos = eyePos.xyz;
+  gl_Position = projectionMatrix * eyePos;
+}
+`;
+	function finiteOr(v, fallback) {
+		return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+	}
+	function finiteOr0(v) {
+		return finiteOr(v, 0);
+	}
 	var ANGLE_KEYS = [
 		"N",
 		"NE",
@@ -6312,6 +6484,51 @@ void main() {
 		}
 		sharedAtlasTex.needsUpdate = true;
 		let opaqueBounds = computeOpaqueBounds(tileSize, spriteMap, packedAtlas, resolver);
+		let fxSignature = "";
+		const atlasW = packedAtlas.texture.width || 1;
+		const atlasH = packedAtlas.texture.height || 1;
+		/** Replace the stage uniforms of a layer's uniform set for `stages`. */
+		function resetStageUniforms(uniforms, stages) {
+			for (const k of Object.keys(uniforms)) if (k.startsWith("uFx") && k !== "uFxTime") delete uniforms[k];
+			stages.forEach(({ def }, idx) => {
+				const i = idx + 1;
+				uniforms[billboardEffectUniform(i, "on")] = { value: 1 };
+				for (const [name, kind] of Object.entries(def.params)) uniforms[billboardEffectUniform(i, name)] = { value: kind === "vec3" ? new three.Vector3() : 0 };
+			});
+		}
+		function makeLayerMaterial(uniforms, stages) {
+			return new three.ShaderMaterial({
+				vertexShader: BILLBOARD_VERT,
+				fragmentShader: composeBillboardFragment(stages),
+				uniforms,
+				transparent: true,
+				depthWrite: false,
+				side: three.DoubleSide,
+				lights: true
+			});
+		}
+		/** Write every stage's on/param uniforms from its stack entry. */
+		function writeStageUniforms(uniforms, stages) {
+			stages.forEach(({ effect, def }, idx) => {
+				const i = idx + 1;
+				const on = uniforms[billboardEffectUniform(i, "on")];
+				if (on) on.value = effect.enabled === false ? 0 : 1;
+				const params = effect.params ?? {};
+				for (const [name, kind] of Object.entries(def.params)) {
+					const u = uniforms[billboardEffectUniform(i, name)];
+					if (!u) continue;
+					const raw = Object.prototype.hasOwnProperty.call(params, name) ? params[name] : void 0;
+					if (kind === "vec3") {
+						const v = u.value;
+						if (Array.isArray(raw)) v.set(finiteOr0(raw[0]), finiteOr0(raw[1]), finiteOr0(raw[2]));
+						else {
+							const n = finiteOr0(raw);
+							v.set(n, n, n);
+						}
+					} else u.value = Array.isArray(raw) ? finiteOr0(raw[0]) : finiteOr0(raw);
+				}
+			});
+		}
 		function getRect(tile) {
 			const id = resolveTile(tile, resolver);
 			const sprite = packedAtlas.getById(id);
@@ -6399,18 +6616,14 @@ void main() {
 				uFogNear: { value: fog.near ?? 5 },
 				uFogFar: { value: fog.far ?? 24 },
 				uPaletteMode: { value: 0 },
-				uDark: { value: 0 }
+				uDark: { value: 0 },
+				uTint: { value: new three.Vector3(1, 1, 1) },
+				uTintStrength: { value: 0 },
+				uPadScale: { value: new three.Vector2(1, 1) },
+				uTexel: { value: new three.Vector2(1 / 64, 1 / 64) },
+				uFxTime: { value: 0 }
 			};
-			const uniforms = three.UniformsUtils.merge([three.UniformsLib.lights, appUniforms]);
-			const mat = new three.ShaderMaterial({
-				vertexShader: BILLBOARD_VERT,
-				fragmentShader: BILLBOARD_FRAG,
-				uniforms,
-				transparent: true,
-				depthWrite: false,
-				side: three.DoubleSide,
-				lights: true
-			});
+			const mat = makeLayerMaterial(three.UniformsUtils.merge([three.UniformsLib.lights, appUniforms]), []);
 			const geo = new three.PlaneGeometry(1, 1);
 			const mesh = new three.Mesh(geo, mat);
 			mesh.renderOrder = 1;
@@ -6426,7 +6639,7 @@ void main() {
 			};
 		});
 		return {
-			update(ent, cameraYaw, tileSize, ceilingH, floorY, placement) {
+			update(ent, cameraYaw, tileSize, ceilingH, floorY, placement, effectTimeMs) {
 				const useYaw = ent.forcedYaw ?? cameraYaw;
 				const placeScale = placement?.scale ?? 1;
 				const wx = (ent.x + .5 + (placement?.offsetX ?? 0)) * tileSize;
@@ -6452,6 +6665,20 @@ void main() {
 				const rawLevel = palette?.levelAt(Math.round(ent.x), Math.round(ent.z)) ?? null;
 				const level = rawLevel === null ? null : spriteMap.emissive ? 0 : rawLevel;
 				const levelCount = palette?.levelCount() ?? 1;
+				const { stages, signature } = resolveBillboardEffects(placement?.effects);
+				if (signature !== fxSignature) {
+					fxSignature = signature;
+					for (const entry of layerEntries) {
+						const old = entry.mesh.material;
+						resetStageUniforms(old.uniforms, stages);
+						entry.mesh.material = makeLayerMaterial(old.uniforms, stages);
+						old.dispose();
+					}
+				}
+				const marginPx = billboardEffectMargin(stages);
+				const tintRgb = parseTintHex(placement?.tint);
+				const tintStrength = tintRgb ? Math.min(1, Math.max(0, finiteOr(placement?.tintStrength, 1))) : 0;
+				const fxTime = finiteOr(effectTimeMs, performance.now()) / 1e3;
 				for (const entry of layerEntries) {
 					const override = overrides?.find((o) => o.layerIndex === entry.layerIndex);
 					const rawTile = override?.tile ?? entry.baseLayer.tile;
@@ -6464,8 +6691,18 @@ void main() {
 					layerMat.uniforms.uUvW.value = rect.w;
 					layerMat.uniforms.uUvH.value = rect.h;
 					layerMat.uniforms.uOpacity.value = override?.opacity ?? entry.baseLayer.opacity ?? 1;
+					layerMat.uniforms.uTint.value.set(tintRgb?.[0] ?? 1, tintRgb?.[1] ?? 1, tintRgb?.[2] ?? 1);
+					layerMat.uniforms.uTintStrength.value = tintStrength;
+					layerMat.uniforms.uFxTime.value = fxTime;
+					writeStageUniforms(layerMat.uniforms, stages);
+					const pxW = rect.w * atlasW > 0 ? rect.w * atlasW : spriteMap.frameSize.w;
+					const pxH = rect.h * atlasH > 0 ? rect.h * atlasH : spriteMap.frameSize.h;
+					layerMat.uniforms.uTexel.value.set(1 / pxW, 1 / pxH);
+					const padX = (pxW + 2 * marginPx) / pxW;
+					const padY = (pxH + 2 * marginPx) / pxH;
+					layerMat.uniforms.uPadScale.value.set(padX, padY);
 					const s = (entry.baseLayer.scale ?? 1) * placeScale;
-					entry.mesh.scale.set(sprW * s, sprH * s, 1);
+					entry.mesh.scale.set(sprW * s * padX, sprH * s * padY, 1);
 					const bob = entry.baseLayer.bob;
 					const bobTheta = bob ? performance.now() / 1e3 * (bob.speed ?? 2) + (bob.phase ?? 0) : 0;
 					const bobX = bob ? (bob.amplitudeX ?? 0) * Math.sin(bobTheta) : 0;
@@ -7048,8 +7285,11 @@ void main() {
 	* the pass cannot change how on-palette pixels look (no colour-space
 	* conversion happens anywhere on the way).
 	*/
-	/** Most palette colours the pass can test against (fixed shader array size). */
-	var PALETTE_CHECK_MAX_COLORS = 64;
+	/**
+	* Most palette colours the pass can test against (the width of the 256×1
+	* palette data texture the shader reads).
+	*/
+	var PALETTE_CHECK_MAX_COLORS = 256;
 	/**
 	* Parse palette entries (CSS colour strings or `0xRRGGBB` numbers) into
 	* 0-255 `[r, g, b]` triplets, as written to an 8-bit sRGB canvas.
@@ -7058,7 +7298,7 @@ void main() {
 	*/
 	function parsePaletteColors(palette) {
 		if (!Array.isArray(palette) || palette.length === 0) throw new Error("paletteCheck: palette must be a non-empty array of colours");
-		if (palette.length > 64) throw new Error(`paletteCheck: palette has ${palette.length} colours, the most supported is 64`);
+		if (palette.length > 256) throw new Error(`paletteCheck: palette has ${palette.length} colours, the most supported is 256`);
 		const c = new three.Color();
 		return palette.map((p, i) => {
 			let hex;
@@ -7095,7 +7335,8 @@ void main() {
 	var FRAGMENT = `
 precision highp float;
 uniform sampler2D tFrame;
-uniform vec3 uPalette[64];
+// 256×1 RGBA8 data texture (no colour space): texel i holds palette colour i.
+uniform sampler2D uPaletteTex;
 uniform int uCount;
 uniform float uTolerance;
 
@@ -7103,9 +7344,10 @@ void main() {
   // texelFetch: the exact stored bytes of this pixel, no filtering or UV maths.
   vec4 src = texelFetch(tFrame, ivec2(gl_FragCoord.xy), 0);
   vec3 c = floor(src.rgb * 255.0 + 0.5);
-  for (int i = 0; i < 64; i++) {
+  for (int i = 0; i < 256; i++) {
     if (i >= uCount) break;
-    vec3 d = abs(c - uPalette[i]);
+    vec3 p = floor(texelFetch(uPaletteTex, ivec2(i, 0), 0).rgb * 255.0 + 0.5);
+    vec3 d = abs(c - p);
     // Integer-valued floats: the 0.5 margin absorbs float rounding.
     if (max(d.r, max(d.g, d.b)) <= uTolerance + 0.5) {
       gl_FragColor = src;
@@ -7120,13 +7362,20 @@ void main() {
 	* {@link parsePaletteColors}; `tolerance` from {@link clampPaletteTolerance}.
 	*/
 	function createPaletteCheckPass(colors, tolerance) {
-		const paletteUniform = Array.from({ length: 64 }, () => new three.Vector3());
+		const paletteData = new Uint8Array(256 * 4);
+		const paletteTex = new three.DataTexture(paletteData, 256, 1, three.RGBAFormat, three.UnsignedByteType);
+		paletteTex.minFilter = three.NearestFilter;
+		paletteTex.magFilter = three.NearestFilter;
+		paletteTex.generateMipmaps = false;
+		paletteTex.colorSpace = three.NoColorSpace;
+		paletteTex.flipY = false;
+		paletteTex.unpackAlignment = 1;
 		const material = new three.ShaderMaterial({
 			vertexShader: VERTEX,
 			fragmentShader: FRAGMENT,
 			uniforms: {
 				tFrame: { value: null },
-				uPalette: { value: paletteUniform },
+				uPaletteTex: { value: paletteTex },
 				uCount: { value: 0 },
 				uTolerance: { value: 0 }
 			},
@@ -7154,11 +7403,15 @@ void main() {
 		const blitCamera = new three.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 		let frameTex = null;
 		function setPalette(list, tol) {
-			for (let i = 0; i < 64; i++) {
+			for (let i = 0; i < 256; i++) {
 				const rgb = list[i];
-				paletteUniform[i].set(rgb?.[0] ?? 0, rgb?.[1] ?? 0, rgb?.[2] ?? 0);
+				paletteData[i * 4] = rgb?.[0] ?? 0;
+				paletteData[i * 4 + 1] = rgb?.[1] ?? 0;
+				paletteData[i * 4 + 2] = rgb?.[2] ?? 0;
+				paletteData[i * 4 + 3] = 255;
 			}
-			material.uniforms.uCount.value = Math.min(list.length, 64);
+			paletteTex.needsUpdate = true;
+			material.uniforms.uCount.value = Math.min(list.length, 256);
 			material.uniforms.uTolerance.value = tol;
 		}
 		setPalette(colors, tolerance);
@@ -7179,6 +7432,7 @@ void main() {
 			dispose() {
 				frameTex?.dispose();
 				frameTex = null;
+				paletteTex.dispose();
 				material.dispose();
 				geometry.dispose();
 			}
@@ -7711,6 +7965,7 @@ void main() {
 		const fov = options.fov ?? 75;
 		const fogNear = options.fogNear ?? 5;
 		const fogFar = options.fogFar ?? 24;
+		const effectClock = options.effectClock ?? (() => performance.now());
 		const fogHex = options.fogColor ?? "#000000";
 		const lerpFactor = options.lerpFactor ?? .18;
 		const moveAnimMs = options.moveAnimMs ?? 130;
@@ -9173,6 +9428,7 @@ void main() {
 					if (u) u.value.set(cfx, cfz);
 				}
 				const fogFar2 = fogFar * fogFar;
+				const fxTimeMs = effectClock();
 				for (const e of currentEntities) {
 					if (!e.alive) continue;
 					const dx = (e.x + .5) * tileSize - curX;
@@ -9197,7 +9453,7 @@ void main() {
 									x: rx,
 									z: rz
 								};
-								handle.update(renderEntity, curYaw, tileSize, ceilingH, floorY);
+								handle.update(renderEntity, curYaw, tileSize, ceilingH, floorY, void 0, fxTimeMs);
 							}
 						}
 					} else {
@@ -9233,7 +9489,7 @@ void main() {
 								x: rx,
 								z: rz
 							};
-							handle.update(renderObj, curYaw, tileSize, ceilingH, floorY, obj);
+							handle.update(renderObj, curYaw, tileSize, ceilingH, floorY, obj, fxTimeMs);
 						}
 					}
 				}
@@ -10758,7 +11014,7 @@ void main() {
 	*/
 	function exportDungeonMap(dungeon, options) {
 		return {
-			version: "1.0.24",
+			version: "1.0.25",
 			exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...options.meta !== void 0 ? { meta: options.meta } : {},
 			generatorOptions: options.generatorOptions,
@@ -11543,6 +11799,7 @@ void main() {
 		};
 	}
 	//#endregion
+	exports.BILLBOARD_EFFECT_MAX_MARGIN = BILLBOARD_EFFECT_MAX_MARGIN;
 	exports.DEFAULT_PALETTE_LEVELS = DEFAULT_PALETTE_LEVELS;
 	exports.DEFAULT_STEP_HEIGHT = DEFAULT_STEP_HEIGHT;
 	exports.DEFAULT_VARIANT_PATTERN = DEFAULT_VARIANT_PATTERN;
@@ -11596,6 +11853,7 @@ void main() {
 	exports.fluidFieldFromDungeon = fluidFieldFromDungeon;
 	exports.generateCellularDungeon = generateCellularDungeon;
 	exports.getTheme = getTheme;
+	exports.hasBillboardEffect = hasBillboardEffect;
 	exports.importDungeonMap = importDungeonMap;
 	exports.isBlockedCell = isBlockedCell;
 	exports.isLightPassableCell = isLightPassableCell;
@@ -11611,6 +11869,7 @@ void main() {
 	exports.parsePaletteColors = parsePaletteColors;
 	exports.placeFluidCircle = placeFluidCircle;
 	exports.rampColor = rampColor;
+	exports.registerBillboardEffect = registerBillboardEffect;
 	exports.registerTheme = registerTheme;
 	exports.resolveEasing = resolveEasing;
 	exports.resolvePaletteBands = resolvePaletteBands;

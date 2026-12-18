@@ -418,7 +418,7 @@ export type PlaceAPI = {
      * The placement is stored in `game.dungeon.objects` and rendered when passed
      * to `renderer.setObjects(game.dungeon.objects)`.
      */
-    billboard(x: number, z: number, type: string, spriteMap: SpriteMap, opts?: Pick<ObjectPlacement, "id" | "offsetX" | "offsetZ" | "offsetY" | "yaw" | "scale" | "meta">): void;
+    billboard(x: number, z: number, type: string, spriteMap: SpriteMap, opts?: Pick<ObjectPlacement, "id" | "offsetX" | "offsetZ" | "offsetY" | "yaw" | "scale" | "meta" | "flipX" | "forcedYaw" | "effects" | "tint" | "tintStrength">): void;
     npc(x: number, z: number, type: string, opts?: Record<string, unknown>): void;
     enemy(x: number, z: number, type: string, opts?: Record<string, unknown>): void;
     decoration(x: number, z: number, type: string, opts?: Record<string, unknown>): void;
