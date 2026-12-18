@@ -534,7 +534,18 @@ export type PlaceAPI = {
 		spriteMap: SpriteMap,
 		opts?: Pick<
 			ObjectPlacement,
-			"id" | "offsetX" | "offsetZ" | "offsetY" | "yaw" | "scale" | "meta"
+			| "id"
+			| "offsetX"
+			| "offsetZ"
+			| "offsetY"
+			| "yaw"
+			| "scale"
+			| "meta"
+			| "flipX"
+			| "forcedYaw"
+			| "effects"
+			| "tint"
+			| "tintStrength"
 		>,
 	): void;
 	npc(x: number, z: number, type: string, opts?: Record<string, unknown>): void;

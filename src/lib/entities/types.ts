@@ -100,6 +100,12 @@ export interface ObjectPlacement {
   /** Yaw rotation in radians. Ignored by camera-facing billboards. */
   yaw?: number;
   /**
+   * Fixed billboard yaw in radians ("facade" sprites that don't turn to face
+   * the camera). Read every frame by the billboard's `update()`; when unset
+   * the sprite faces the camera.
+   */
+  forcedYaw?: number;
+  /**
    * Uniform scale multiplier. Billboards multiply every sprite layer's
    * `scale` by this, keeping the sprite anchored to the floor.
    */
@@ -120,6 +126,42 @@ export interface ObjectPlacement {
    * flipped placement still hits it.
    */
   flipX?: boolean;
+  /**
+   * Ordered billboard effect stack (see `registerBillboardEffect()`). Read
+   * every frame in the billboard's `update()`, like `flipX`: list order is
+   * application order (each entry works on the output of the ones before
+   * it). Changing the list of types swaps the layer's shader program;
+   * toggling `enabled` or changing `params` only writes uniforms. Unknown
+   * types are skipped with one console warning per type.
+   */
+  effects?: BillboardEffect[];
+  /**
+   * Per-placement tint, `"#rrggbb"`. Multiplies the sprite's colour before
+   * the effect stack runs (effect colours such as outlines are not tinted).
+   * Read every frame.
+   */
+  tint?: string;
+  /**
+   * Tint strength 0..1 (default 1): `mix(base, base * tint, tintStrength)`.
+   * Ignored without `tint`.
+   */
+  tintStrength?: number;
+}
+
+/**
+ * One entry of a billboard effect stack (`ObjectPlacement.effects`).
+ * `type` names an effect registered with `registerBillboardEffect()`.
+ */
+export interface BillboardEffect {
+  type: string;
+  /** Default true. A disabled entry passes the previous stage through. */
+  enabled?: boolean;
+  /**
+   * Uniform values keyed by the param names the type declared. `float`
+   * params take a number; `vec3` params take `[r, g, b]` in 0..1. Missing
+   * params read as 0.
+   */
+  params?: Record<string, number | number[]>;
 }
 
 /** A mobile (billboard sprite) placed in the world. */

@@ -4,7 +4,15 @@
 // Supports layered sprite rendering with multi-angle variants.
 
 import * as THREE from "three";
-import type { EntityBase } from "../entities/types";
+import type { BillboardEffect, EntityBase } from "../entities/types";
+import {
+	billboardEffectMargin,
+	billboardEffectUniform,
+	composeBillboardFragment,
+	parseTintHex,
+	resolveBillboardEffects,
+} from "./billboardEffects";
+import type { ResolvedBillboardEffect } from "./billboardEffects";
 import { resolveTile } from "./tileAtlas";
 import type { PackedAtlas } from "./textureLoader";
 import { spriteToUvRect } from "./textureLoader";
@@ -114,55 +122,8 @@ void main() {
 }
 `;
 
-const BILLBOARD_FRAG = /* glsl */ `
-#include <common>
-#include <lights_pars_begin>
-
-uniform sampler2D uAtlas;
-uniform float uUvX;
-uniform float uUvY;
-uniform float uUvW;
-uniform float uUvH;
-uniform float uOpacity;
-uniform vec3 uFogColor;
-uniform float uFogNear;
-uniform float uFogFar;
-// 'paletteBands' lighting: 1 = skip all shading, binary alpha, opaque output.
-uniform float uPaletteMode;
-// 'paletteBands' lighting: 1 = sprite stands in a dark cell → flat uFogColor silhouette.
-uniform float uDark;
-
-varying vec2 vUv;
-varying float vFogDist;
-varying vec3 vViewPos;
-
-void main() {
-  vec2 atlasUv = vec2(uUvX + vUv.x * uUvW, uUvY + vUv.y * uUvH);
-  vec4 color = texture2D(uAtlas, atlasUv);
-  if (color.a < 0.01) discard;
-
-  if (uPaletteMode > 0.5) {
-    // Tile was already swapped for its light-level variant on the CPU.
-    if (color.a < 0.5 || uOpacity < 0.5) discard;
-    gl_FragColor = vec4(uDark > 0.5 ? uFogColor : color.rgb, 1.0);
-    return;
-  }
-
-  vec3 lightAccum = ambientLightColor;
-  #if NUM_POINT_LIGHTS > 0
-    for (int i = 0; i < NUM_POINT_LIGHTS; i++) {
-      vec3 lVec = pointLights[i].position - vViewPos;
-      float atten = getDistanceAttenuation(
-        length(lVec), pointLights[i].distance, pointLights[i].decay);
-      lightAccum += pointLights[i].color * atten;
-    }
-  #endif
-  color.rgb *= lightAccum;
-
-  float fogFactor = smoothstep(uFogNear, uFogFar, vFogDist);
-  gl_FragColor = vec4(mix(color.rgb, uFogColor, fogFactor), color.a * uOpacity);
-}
-`;
+// The fragment shader is composed per effect stack by `billboardEffects.ts`
+// (`composeBillboardFragment`); with no stack it draws the plain sprite.
 
 // ---------------------------------------------------------------------------
 // Internal types
@@ -186,12 +147,23 @@ export interface BillboardPlacementOffset {
 	 * `entity.flipX` when set. Read every frame, like the offsets above.
 	 */
 	flipX?: boolean;
+	/**
+	 * Ordered effect stack (see `registerBillboardEffect()`), read every
+	 * frame. Changing the list of types swaps the layer shader program.
+	 */
+	effects?: BillboardEffect[];
+	/** `"#rrggbb"` multiply tint applied before the effect stack. */
+	tint?: string;
+	/** Tint strength 0..1, default 1. */
+	tintStrength?: number;
 }
 
 export interface BillboardHandle {
 	/**
 	 * Update position, orientation, and angle-variant uniforms each frame.
-	 * `placement` (object billboards) shifts and scales the whole sprite.
+	 * `placement` (object billboards) shifts and scales the whole sprite and
+	 * carries its tint and effect stack. `effectTimeMs` is the effect clock
+	 * (default `performance.now()`), exposed to effects as `$time` seconds.
 	 */
 	update(
 		entity: EntityBase,
@@ -200,6 +172,7 @@ export interface BillboardHandle {
 		ceilingH: number,
 		floorY: number,
 		placement?: BillboardPlacementOffset,
+		effectTimeMs?: number,
 	): void;
 	/** Show or hide all meshes in this billboard without disposing GPU resources. */
 	setVisible(visible: boolean): void;
@@ -222,6 +195,14 @@ interface LayerMeshEntry {
 	};
 	baseLayer: SpriteLayer;
 	layerIndex: number;
+}
+
+function finiteOr(v: unknown, fallback: number): number {
+	return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
+function finiteOr0(v: unknown): number {
+	return finiteOr(v, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -294,6 +275,74 @@ export function createBillboard(
 	atlasTex.needsUpdate = true;*/
 
 	let opaqueBounds = computeOpaqueBounds(tileSize, spriteMap, packedAtlas, resolver);
+
+	// Effect stack state: the composed program depends only on the resolved
+	// type list (`fxSignature`); toggles and params only write uniforms.
+	let fxSignature = "";
+	const atlasW = (packedAtlas.texture as { width?: number }).width || 1;
+	const atlasH = (packedAtlas.texture as { height?: number }).height || 1;
+
+	/** Replace the stage uniforms of a layer's uniform set for `stages`. */
+	function resetStageUniforms(
+		uniforms: Record<string, THREE.IUniform>,
+		stages: readonly ResolvedBillboardEffect[],
+	) {
+		for (const k of Object.keys(uniforms)) {
+			if (k.startsWith("uFx") && k !== "uFxTime") delete uniforms[k];
+		}
+		stages.forEach(({ def }, idx) => {
+			const i = idx + 1;
+			uniforms[billboardEffectUniform(i, "on")] = { value: 1 };
+			for (const [name, kind] of Object.entries(def.params)) {
+				uniforms[billboardEffectUniform(i, name)] = {
+					value: kind === "vec3" ? new THREE.Vector3() : 0,
+				};
+			}
+		});
+	}
+
+	function makeLayerMaterial(
+		uniforms: Record<string, THREE.IUniform>,
+		stages: readonly ResolvedBillboardEffect[],
+	) {
+		return new THREE.ShaderMaterial({
+			vertexShader: BILLBOARD_VERT,
+			fragmentShader: composeBillboardFragment(stages),
+			uniforms,
+			transparent: true,
+			depthWrite: false,
+			side: THREE.DoubleSide,
+			lights: true,
+		});
+	}
+
+	/** Write every stage's on/param uniforms from its stack entry. */
+	function writeStageUniforms(
+		uniforms: Record<string, THREE.IUniform>,
+		stages: readonly ResolvedBillboardEffect[],
+	) {
+		stages.forEach(({ effect, def }, idx) => {
+			const i = idx + 1;
+			const on = uniforms[billboardEffectUniform(i, "on")];
+			if (on) on.value = effect.enabled === false ? 0 : 1;
+			const params = effect.params ?? {};
+			for (const [name, kind] of Object.entries(def.params)) {
+				const u = uniforms[billboardEffectUniform(i, name)];
+				if (!u) continue;
+				const raw = Object.prototype.hasOwnProperty.call(params, name) ? params[name] : undefined;
+				if (kind === "vec3") {
+					const v = u.value as THREE.Vector3;
+					if (Array.isArray(raw)) v.set(finiteOr0(raw[0]), finiteOr0(raw[1]), finiteOr0(raw[2]));
+					else {
+						const n = finiteOr0(raw);
+						v.set(n, n, n);
+					}
+				} else {
+					u.value = Array.isArray(raw) ? finiteOr0(raw[0]) : finiteOr0(raw);
+				}
+			}
+		});
+	}
 
 	function getRect(tile: string | number) {
 		const id = resolveTile(tile, resolver);
@@ -408,21 +457,18 @@ export function createBillboard(
 				uFogFar: { value: fog.far ?? 24 },
 				uPaletteMode: { value: 0 },
 				uDark: { value: 0 },
+				uTint: { value: new THREE.Vector3(1, 1, 1) },
+				uTintStrength: { value: 0 },
+				uPadScale: { value: new THREE.Vector2(1, 1) },
+				uTexel: { value: new THREE.Vector2(1 / 64, 1 / 64) },
+				uFxTime: { value: 0 },
 			};
 			const uniforms = THREE.UniformsUtils.merge([
 				THREE.UniformsLib.lights,
 				appUniforms,
 			]);
 
-			const mat = new THREE.ShaderMaterial({
-				vertexShader: BILLBOARD_VERT,
-				fragmentShader: BILLBOARD_FRAG,
-				uniforms,
-				transparent: true,
-				depthWrite: false,
-				side: THREE.DoubleSide,
-				lights: true,
-			});
+			const mat = makeLayerMaterial(uniforms, []);
 
 			const geo = new THREE.PlaneGeometry(1, 1);
 			const mesh = new THREE.Mesh(geo, mat);
@@ -442,7 +488,7 @@ export function createBillboard(
 	);
 
 	return {
-		update(ent, cameraYaw, tileSize, ceilingH, floorY, placement) {
+		update(ent, cameraYaw, tileSize, ceilingH, floorY, placement, effectTimeMs) {
 			const useYaw = (ent.forcedYaw as number) ?? cameraYaw;	// support facades with fixed angle
 			const placeScale = placement?.scale ?? 1;
 
@@ -493,6 +539,24 @@ export function createBillboard(
 			const level = rawLevel === null ? null : spriteMap.emissive ? 0 : rawLevel;
 			const levelCount = palette?.levelCount() ?? 1;
 
+			// Effect stack: swap programs only when the resolved type list changes.
+			const { stages, signature } = resolveBillboardEffects(placement?.effects);
+			if (signature !== fxSignature) {
+				fxSignature = signature;
+				for (const entry of layerEntries) {
+					const old = entry.mesh.material as THREE.ShaderMaterial;
+					resetStageUniforms(old.uniforms, stages);
+					entry.mesh.material = makeLayerMaterial(old.uniforms, stages);
+					old.dispose();
+				}
+			}
+			const marginPx = billboardEffectMargin(stages);
+			const tintRgb = parseTintHex(placement?.tint);
+			const tintStrength = tintRgb
+				? Math.min(1, Math.max(0, finiteOr(placement?.tintStrength, 1)))
+				: 0;
+			const fxTime = finiteOr(effectTimeMs, performance.now()) / 1000;
+
 			for (const entry of layerEntries) {
 				const override = overrides?.find((o) => o.layerIndex === entry.layerIndex);
 				const rawTile = override?.tile ?? entry.baseLayer.tile;
@@ -509,8 +573,24 @@ export function createBillboard(
 				layerMat.uniforms.uUvH!.value = rect.h;
 				layerMat.uniforms.uOpacity!.value = override?.opacity ?? entry.baseLayer.opacity ?? 1;
 
+				// Tint, effect clock, stage uniforms, texel size and margin growth.
+				(layerMat.uniforms.uTint!.value as THREE.Vector3).set(
+					tintRgb?.[0] ?? 1,
+					tintRgb?.[1] ?? 1,
+					tintRgb?.[2] ?? 1,
+				);
+				layerMat.uniforms.uTintStrength!.value = tintStrength;
+				layerMat.uniforms.uFxTime!.value = fxTime;
+				writeStageUniforms(layerMat.uniforms, stages);
+				const pxW = rect.w * atlasW > 0 ? rect.w * atlasW : spriteMap.frameSize.w;
+				const pxH = rect.h * atlasH > 0 ? rect.h * atlasH : spriteMap.frameSize.h;
+				(layerMat.uniforms.uTexel!.value as THREE.Vector2).set(1 / pxW, 1 / pxH);
+				const padX = (pxW + 2 * marginPx) / pxW;
+				const padY = (pxH + 2 * marginPx) / pxH;
+				(layerMat.uniforms.uPadScale!.value as THREE.Vector2).set(padX, padY);
+
 				const s = (entry.baseLayer.scale ?? 1) * placeScale;
-				entry.mesh.scale.set(sprW * s, sprH * s, 1);
+				entry.mesh.scale.set(sprW * s * padX, sprH * s * padY, 1);
 
 				const bob = entry.baseLayer.bob;
 				const bobTheta = bob ? (performance.now() / 1000) * (bob.speed ?? 2) + (bob.phase ?? 0) : 0;

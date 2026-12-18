@@ -379,6 +379,13 @@ export type DungeonRendererOptions = {
    * {@link PaletteCheckOptions}).
    */
   paletteCheck?: PaletteCheckOptions | null;
+  /**
+   * Clock for billboard effect stacks (`ObjectPlacement.effects`), in
+   * milliseconds; exposed to effect GLSL as `$time` seconds. Read once per
+   * frame. Pass a pausable clock to freeze animated effects. Default
+   * `performance.now`.
+   */
+  effectClock?: () => number;
 };
 
 // ---------------------------------------------------------------------------
@@ -747,13 +754,13 @@ export type DungeonRenderer = {
   /**
    * Turn the palette check pass on, update it, or (with `null`) turn it off.
    * While on, every final screen pixel whose colour isn't in `palette` (CSS
-   * colour strings or `0xRRGGBB` numbers, 1-64 entries) is drawn magenta
+   * colour strings or `0xRRGGBB` numbers, 1-256 entries) is drawn magenta
    * (`#ff00ff`). `tolerance` (default `0`, exact match) is how many 0-255
    * steps any one channel may differ from a palette colour; it is rounded and
    * clamped to 0-255. `overlayScene` is drawn after the pass and is never
    * checked. Turning it off releases the pass's GPU resources, so an
-   * unchecked frame costs nothing extra; updating while on only changes
-   * uniforms. Throws an `Error` for an invalid palette (the current setting
+   * unchecked frame costs nothing extra; updating while on only rewrites the
+   * palette texture and uniforms. Throws an `Error` for an invalid palette (the current setting
    * is left unchanged). See {@link PaletteCheckOptions}.
    */
   setPaletteCheck(palette: (string | number)[] | null, tolerance?: number): void;
@@ -820,6 +827,7 @@ export function createDungeonRenderer(
   const fov = options.fov ?? 75;
   const fogNear = options.fogNear ?? 5;
   const fogFar = options.fogFar ?? 24;
+  const effectClock = options.effectClock ?? (() => performance.now());
   const fogHex = options.fogColor ?? "#000000";
   const lerpFactor = options.lerpFactor ?? 0.18;
   const moveAnimMs = options.moveAnimMs ?? 130;
@@ -3310,6 +3318,7 @@ export function createDungeonRenderer(
 
       // Update live entity billboards and box-geometry meshes; cull beyond fogFar.
       const fogFar2 = fogFar * fogFar;
+      const fxTimeMs = effectClock();
       for (const e of currentEntities) {
         if (!e.alive) continue;
         const dx = (e.x + 0.5) * tileSize - curX;
@@ -3336,7 +3345,7 @@ export function createDungeonRenderer(
             handle.setVisible(inRange);
             if (inRange) {
               const renderEntity = rx === e.x && rz === e.z ? e : { ...e, x: rx, z: rz };
-              handle.update(renderEntity, curYaw, tileSize, ceilingH, floorY);
+              handle.update(renderEntity, curYaw, tileSize, ceilingH, floorY, undefined, fxTimeMs);
             }
           }
         } else {
@@ -3382,6 +3391,7 @@ export function createDungeonRenderer(
               ceilingH,
               floorY,
               obj,
+              fxTimeMs,
             );
           }
         }

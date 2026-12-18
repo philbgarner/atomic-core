@@ -23,6 +23,7 @@ src/lib/
     faceRotation.ts
     temperatureMask.ts
     billboardSprites.ts
+    billboardEffects.ts
     textureLoader.ts
     skybox.ts
     fluidMask.ts
@@ -122,6 +123,20 @@ Camera-facing billboard quads driven by a multi-layer sprite system. Actors decl
 
 ---
 
+### Billboard effect stacks and per-placement tint
+
+`ObjectPlacement` billboards can carry an ordered effect stack (`effects: BillboardEffect[]`, each `{ type, enabled?, params? }`) and a multiply tint (`tint: "#rrggbb"`, `tintStrength` 0..1, default 1: `mix(base, base * tint, strength)`). atomic-core ships only the mechanism; effect types are GLSL snippets the host registers with `registerBillboardEffect(type, { params, glsl, margin?, emissive? })` (returns an unregister function; registering a type again replaces it). Each layer's fragment shader is composed from the ordered list of types: `struct Fx { vec4 c; float e; }` (colour and how unlit the pixel is), `stage0(uv)` samples the tinted atlas texel at tile-space uv (transparent outside 0..1, clamped half a texel inside the tile rect so neighbours never bleed in), and stage `i` is the effect's body with `$prev(uv)` → `stage{i-1}(uv)`, `$param(name)` → `uFx{i}_{name}`, `$time` → effect-clock seconds and `$texel` → one sprite pixel in tile uv; `fxHash11`/`fxHash21` helpers are always present. A `uFx{i}_on` uniform makes a disabled entry pass through, so toggling never recompiles; the material is swapped only when the resolved type list changes (three caches programs by source). Unknown types are skipped with one console warning per type. `main` applies alpha discard, lights the colour by `mix(c * light, c, e)`, fogs it and multiplies by layer opacity; the `'paletteBands'` path runs the stack before its binary alpha. Each frame the quad grows by the largest `margin(params)` of the enabled entries (sprite pixels, capped at 64) with `uPadScale` remapping uv; the pick mesh and floor anchor do not move. The effect clock is `DungeonRendererOptions.effectClock` (ms, default `performance.now`). Entity billboards (`EntityBase.spriteMap`) get no stack or tint.
+
+**Files:**
+- `rendering/billboardEffects.ts` — `registerBillboardEffect()`, `hasBillboardEffect()`, `BillboardEffectDef`, `BillboardEffectParamKind`, `BILLBOARD_EFFECT_MAX_MARGIN`; internal `resolveBillboardEffects()` (registry lookup + program signature), `billboardEffectMargin()`, `billboardEffectUniform()`, `composeBillboardFragment()` (the billboard fragment shader for a stage list), `parseTintHex()`
+- `rendering/billboardSprites.ts` — layer materials built by `composeBillboardFragment()`; `BillboardPlacementOffset.effects`/`tint`/`tintStrength`; `update()` takes an optional `effectTimeMs`, swaps materials on a type-list change, writes tint/clock/texel/stage uniforms and grows the quad by the margin
+- `rendering/dungeonRenderer.ts` — `effectClock` option, read once per frame and passed to every billboard `update()`
+- `entities/types.ts` — `BillboardEffect`; `ObjectPlacement.effects`, `tint`, `tintStrength`, `forcedYaw`
+- `api/createGame.ts` — `place.billboard()` opts accept `flipX`, `forcedYaw`, `effects`, `tint`, `tintStrength`
+- `index.ts` — exports `registerBillboardEffect`, `hasBillboardEffect`, `BILLBOARD_EFFECT_MAX_MARGIN`, `BillboardEffectDef`, `BillboardEffectParamKind`, `BillboardEffect`
+
+---
+
 ### First-person 3D dungeon rendering with lighting and fog
 
 **Files:**
@@ -153,10 +168,10 @@ Palette-safe lighting mode for art drawn in a fixed palette. `lightingMode: 'pal
 
 ### Palette check pass (off-palette pixels drawn magenta)
 
-Art-QA post-process pass. `paletteCheck: { palette, tolerance? }` on `createDungeonRenderer` (or `renderer.setPaletteCheck(palette | null, tolerance?)` at runtime) draws every final screen pixel whose colour isn't in `palette` (1-64 CSS colours or `0xRRGGBB` numbers) as magenta `#ff00ff`, after lighting, fog, sprites and particles. `tolerance` (default 0 = exact) is the most any one 0-255 channel may differ from a palette colour. `renderFrame()` draws the level scene to the screen as before, then (only while the check is on) copies the finished colour buffer into a `FramebufferTexture` and draws a fullscreen triangle whose shader `texelFetch`es each pixel and outputs it unchanged or magenta. Because the copy holds the exact bytes the unchecked frame put on screen, there is no colour-space conversion and on-palette pixels are byte-identical with the check on or off (a linear `WebGLRenderTarget` would not be: built-in materials encode to sRGB only when drawing to the screen, atomic's raw `ShaderMaterial`s never do). `renderer.overlayScene` is drawn after the pass with the same camera and the kept depth buffer, so editor/debug overlays placed there are never checked. With the check off there is no texture, no extra draw, and `overlayScene` costs nothing while empty. `validatePalette()` renders through the same path without `overlayScene`. `examples/localhost/palette-check/` compares off/on frames pixel by pixel.
+Art-QA post-process pass. `paletteCheck: { palette, tolerance? }` on `createDungeonRenderer` (or `renderer.setPaletteCheck(palette | null, tolerance?)` at runtime) draws every final screen pixel whose colour isn't in `palette` (1-256 CSS colours or `0xRRGGBB` numbers) as magenta `#ff00ff`, after lighting, fog, sprites and particles. `tolerance` (default 0 = exact) is the most any one 0-255 channel may differ from a palette colour. `renderFrame()` draws the level scene to the screen as before, then (only while the check is on) copies the finished colour buffer into a `FramebufferTexture` and draws a fullscreen triangle whose shader `texelFetch`es each pixel and outputs it unchanged or magenta. Because the copy holds the exact bytes the unchecked frame put on screen, there is no colour-space conversion and on-palette pixels are byte-identical with the check on or off (a linear `WebGLRenderTarget` would not be: built-in materials encode to sRGB only when drawing to the screen, atomic's raw `ShaderMaterial`s never do). `renderer.overlayScene` is drawn after the pass with the same camera and the kept depth buffer, so editor/debug overlays placed there are never checked. With the check off there is no texture, no extra draw, and `overlayScene` costs nothing while empty. `validatePalette()` renders through the same path without `overlayScene`. `examples/localhost/palette-check/` compares off/on frames pixel by pixel.
 
 **Files:**
-- `rendering/paletteCheck.ts` — `PaletteCheckOptions` type, `PALETTE_CHECK_MAX_COLORS` (64); `parsePaletteColors()` (CSS/number → 0-255 triplets, throws on empty, >64 or unparsable entries), `clampPaletteTolerance()`; `createPaletteCheckPass()` (`FramebufferTexture` copy, blit `ShaderMaterial` with `vec3[64]` palette uniform, fullscreen triangle; `apply()`, `setPalette()`, `dispose()`)
+- `rendering/paletteCheck.ts` — `PaletteCheckOptions` type, `PALETTE_CHECK_MAX_COLORS` (256); `parsePaletteColors()` (CSS/number → 0-255 triplets, throws on empty, >256 or unparsable entries), `clampPaletteTolerance()`; `createPaletteCheckPass()` (`FramebufferTexture` copy, blit `ShaderMaterial` reading the palette from a 256×1 RGBA8 `DataTexture` (`uPaletteTex`, nearest, no colour space) with a `uCount` uniform, fullscreen triangle; `apply()`, `setPalette()`, `dispose()`)
 - `rendering/dungeonRenderer.ts` — `paletteCheck` option, `overlayScene`, `setPaletteCheck()`; `renderFrame()` used by `tick()` and `validatePalette()`; pass disposed on `setPaletteCheck(null)` and `destroy()`
 - `index.ts` — exports `parsePaletteColors`, `clampPaletteTolerance`, `PALETTE_CHECK_MAX_COLORS`, `PaletteCheckOptions`
 

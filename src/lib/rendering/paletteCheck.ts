@@ -12,8 +12,11 @@
  */
 import * as THREE from "three";
 
-/** Most palette colours the pass can test against (fixed shader array size). */
-export const PALETTE_CHECK_MAX_COLORS = 64;
+/**
+ * Most palette colours the pass can test against (the width of the 256×1
+ * palette data texture the shader reads).
+ */
+export const PALETTE_CHECK_MAX_COLORS = 256;
 
 /** Settings for the palette check pass. See `DungeonRendererOptions.paletteCheck`. */
 export type PaletteCheckOptions = {
@@ -92,7 +95,8 @@ void main() {
 const FRAGMENT = /* glsl */ `
 precision highp float;
 uniform sampler2D tFrame;
-uniform vec3 uPalette[${PALETTE_CHECK_MAX_COLORS}];
+// 256×1 RGBA8 data texture (no colour space): texel i holds palette colour i.
+uniform sampler2D uPaletteTex;
 uniform int uCount;
 uniform float uTolerance;
 
@@ -102,7 +106,8 @@ void main() {
   vec3 c = floor(src.rgb * 255.0 + 0.5);
   for (int i = 0; i < ${PALETTE_CHECK_MAX_COLORS}; i++) {
     if (i >= uCount) break;
-    vec3 d = abs(c - uPalette[i]);
+    vec3 p = floor(texelFetch(uPaletteTex, ivec2(i, 0), 0).rgb * 255.0 + 0.5);
+    vec3 d = abs(c - p);
     // Integer-valued floats: the 0.5 margin absorbs float rounding.
     if (max(d.r, max(d.g, d.b)) <= uTolerance + 0.5) {
       gl_FragColor = src;
@@ -121,9 +126,9 @@ export type PaletteCheckPass = {
    * texture to `width`×`height` (drawing-buffer pixels) when needed.
    */
   apply(renderer: THREE.WebGLRenderer, width: number, height: number): void;
-  /** Replace the palette and tolerance (uniform update only, no rebuild). */
+  /** Replace the palette and tolerance (texture and uniform update only, no rebuild). */
   setPalette(colors: [number, number, number][], tolerance: number): void;
-  /** Release the texture, material and geometry. */
+  /** Release the textures, material and geometry. */
   dispose(): void;
 };
 
@@ -135,16 +140,28 @@ export function createPaletteCheckPass(
   colors: [number, number, number][],
   tolerance: number,
 ): PaletteCheckPass {
-  const paletteUniform = Array.from(
-    { length: PALETTE_CHECK_MAX_COLORS },
-    () => new THREE.Vector3(),
+  // The palette as a 256×1 RGBA8 data texture: nearest filtering, no
+  // mipmaps and no colour space, so texelFetch returns the bytes unchanged.
+  const paletteData = new Uint8Array(PALETTE_CHECK_MAX_COLORS * 4);
+  const paletteTex = new THREE.DataTexture(
+    paletteData,
+    PALETTE_CHECK_MAX_COLORS,
+    1,
+    THREE.RGBAFormat,
+    THREE.UnsignedByteType,
   );
+  paletteTex.minFilter = THREE.NearestFilter;
+  paletteTex.magFilter = THREE.NearestFilter;
+  paletteTex.generateMipmaps = false;
+  paletteTex.colorSpace = THREE.NoColorSpace;
+  paletteTex.flipY = false;
+  paletteTex.unpackAlignment = 1;
   const material = new THREE.ShaderMaterial({
     vertexShader: VERTEX,
     fragmentShader: FRAGMENT,
     uniforms: {
       tFrame: { value: null },
-      uPalette: { value: paletteUniform },
+      uPaletteTex: { value: paletteTex },
       uCount: { value: 0 },
       uTolerance: { value: 0 },
     },
@@ -170,8 +187,12 @@ export function createPaletteCheckPass(
   function setPalette(list: [number, number, number][], tol: number): void {
     for (let i = 0; i < PALETTE_CHECK_MAX_COLORS; i++) {
       const rgb = list[i];
-      paletteUniform[i]!.set(rgb?.[0] ?? 0, rgb?.[1] ?? 0, rgb?.[2] ?? 0);
+      paletteData[i * 4] = rgb?.[0] ?? 0;
+      paletteData[i * 4 + 1] = rgb?.[1] ?? 0;
+      paletteData[i * 4 + 2] = rgb?.[2] ?? 0;
+      paletteData[i * 4 + 3] = 255;
     }
+    paletteTex.needsUpdate = true;
     material.uniforms.uCount!.value = Math.min(list.length, PALETTE_CHECK_MAX_COLORS);
     material.uniforms.uTolerance!.value = tol;
   }
@@ -196,6 +217,7 @@ export function createPaletteCheckPass(
     dispose() {
       frameTex?.dispose();
       frameTex = null;
+      paletteTex.dispose();
       material.dispose();
       geometry.dispose();
     },
