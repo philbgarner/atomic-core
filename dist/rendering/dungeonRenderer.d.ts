@@ -182,6 +182,18 @@ export type DungeonRendererOptions = {
      */
     cameraPitch?: number;
     /**
+     * `'firstPerson'` camera offset in world units, in the camera's own frame
+     * (x right, y up, z back), added to the default first-person camera
+     * position (eye height plus the half-cell pullback). Rotates with the
+     * party's yaw. Ignored in the other camera modes. Non-finite fields are
+     * treated as 0. Default: `{ x: 0, y: 0, z: 0 }`. See `setFirstPersonOffset()`.
+     */
+    firstPersonOffset?: {
+        x: number;
+        y: number;
+        z: number;
+    };
+    /**
      * When true, the camera Y position tracks the floor height offset at the
      * player's current cell (in addition to the normal eyeHeightFactor offset).
      * Transitions are smoothed by the same lerpFactor used for X/Z movement.
@@ -570,6 +582,17 @@ export type DungeonRenderer = {
      * looks down). Takes effect on the next rendered frame.
      */
     setCameraPitch(radians: number): void;
+    /**
+     * Update the `'firstPerson'` camera offset at runtime (world units, camera
+     * frame: x right, y up, z back). Fields are merged — omit any to leave it
+     * unchanged; a non-finite value becomes 0. Stored regardless of the active
+     * mode. Takes effect on the next rendered frame.
+     */
+    setFirstPersonOffset(offset: Partial<{
+        x: number;
+        y: number;
+        z: number;
+    }>): void;
     /**
      * Set an explicit camera target cell for `'thirdPerson'`/`'topDown'`
      * modes, overriding auto-follow of the player. Call `followPlayer()` to

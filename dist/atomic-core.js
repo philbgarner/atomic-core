@@ -8963,6 +8963,12 @@ function createDungeonRenderer(element, game, options = {}) {
 	};
 	let topDownHeight = options.topDownHeight ?? tileSize * 6;
 	let cameraPitch = options.cameraPitch ?? -.1;
+	const finiteOr0 = (n) => typeof n === "number" && Number.isFinite(n) ? n : 0;
+	let firstPersonOffset = {
+		x: finiteOr0(options.firstPersonOffset?.x),
+		y: finiteOr0(options.firstPersonOffset?.y),
+		z: finiteOr0(options.firstPersonOffset?.z)
+	};
 	let cameraTargetOverride = options.cameraTarget ?? null;
 	function effectiveTargetCell() {
 		return cameraTargetOverride ?? {
@@ -9113,7 +9119,12 @@ function createDungeonRenderer(element, game, options = {}) {
 				const PULLBACK = .5 * tileSize;
 				const backX = Math.sin(curYaw) * PULLBACK;
 				const backZ = Math.cos(curYaw) * PULLBACK;
-				camera.position.set(curX + backX, curY, curZ + backZ);
+				const fpo = firstPersonOffset;
+				const fpCos = Math.cos(curYaw);
+				const fpSin = Math.sin(curYaw);
+				const fpOffX = fpo.x * fpCos + fpo.z * fpSin;
+				const fpOffZ = -fpo.x * fpSin + fpo.z * fpCos;
+				camera.position.set(curX + backX + fpOffX, curY + fpo.y, curZ + backZ + fpOffZ);
 				camera.rotation.set(cameraPitch, curYaw, 0, "YXZ");
 			} else if (cameraMode === "thirdPerson" || cameraMode === "topDown") {
 				const offY = cameraMode === "topDown" ? topDownHeight : cameraOffset.y;
@@ -9574,6 +9585,13 @@ function createDungeonRenderer(element, game, options = {}) {
 		},
 		setCameraPitch(radians) {
 			cameraPitch = radians;
+		},
+		setFirstPersonOffset(offset) {
+			firstPersonOffset = {
+				x: offset.x === void 0 ? firstPersonOffset.x : finiteOr0(offset.x),
+				y: offset.y === void 0 ? firstPersonOffset.y : finiteOr0(offset.y),
+				z: offset.z === void 0 ? firstPersonOffset.z : finiteOr0(offset.z)
+			};
 		},
 		setCameraTarget(x, z) {
 			cameraTargetOverride = {
@@ -10708,7 +10726,7 @@ function stripNonSerializable(opts) {
 */
 function exportDungeonMap(dungeon, options) {
 	return {
-		version: "1.0.22",
+		version: "1.0.23",
 		exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 		...options.meta !== void 0 ? { meta: options.meta } : {},
 		generatorOptions: options.generatorOptions,
