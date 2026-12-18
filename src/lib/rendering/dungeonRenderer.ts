@@ -235,6 +235,14 @@ export type DungeonRendererOptions = {
    */
   cameraPitch?: number;
   /**
+   * `'firstPerson'` camera offset in world units, in the camera's own frame
+   * (x right, y up, z back), added to the default first-person camera
+   * position (eye height plus the half-cell pullback). Rotates with the
+   * party's yaw. Ignored in the other camera modes. Non-finite fields are
+   * treated as 0. Default: `{ x: 0, y: 0, z: 0 }`. See `setFirstPersonOffset()`.
+   */
+  firstPersonOffset?: { x: number; y: number; z: number };
+  /**
    * When true, the camera Y position tracks the floor height offset at the
    * player's current cell (in addition to the normal eyeHeightFactor offset).
    * Transitions are smoothed by the same lerpFactor used for X/Z movement.
@@ -655,6 +663,13 @@ export type DungeonRenderer = {
    * looks down). Takes effect on the next rendered frame.
    */
   setCameraPitch(radians: number): void;
+  /**
+   * Update the `'firstPerson'` camera offset at runtime (world units, camera
+   * frame: x right, y up, z back). Fields are merged — omit any to leave it
+   * unchanged; a non-finite value becomes 0. Stored regardless of the active
+   * mode. Takes effect on the next rendered frame.
+   */
+  setFirstPersonOffset(offset: Partial<{ x: number; y: number; z: number }>): void;
   /**
    * Set an explicit camera target cell for `'thirdPerson'`/`'topDown'`
    * modes, overriding auto-follow of the player. Call `followPlayer()` to
@@ -3002,6 +3017,13 @@ export function createDungeonRenderer(
   };
   let topDownHeight = options.topDownHeight ?? tileSize * 6;
   let cameraPitch = options.cameraPitch ?? -0.1;
+  const finiteOr0 = (n: unknown): number =>
+    typeof n === "number" && Number.isFinite(n) ? n : 0;
+  let firstPersonOffset = {
+    x: finiteOr0(options.firstPersonOffset?.x),
+    y: finiteOr0(options.firstPersonOffset?.y),
+    z: finiteOr0(options.firstPersonOffset?.z),
+  };
   // null = auto-follow game.player.x/z (see effectiveTargetCell/followPlayer)
   let cameraTargetOverride: CameraTarget | null = options.cameraTarget ?? null;
 
@@ -3230,7 +3252,18 @@ export function createDungeonRenderer(
         const PULLBACK = 0.5 * tileSize;
         const backX = Math.sin(curYaw) * PULLBACK;
         const backZ = Math.cos(curYaw) * PULLBACK;
-        camera.position.set(curX + backX, curY, curZ + backZ);
+        // Offset in the camera's frame (x right, y up, z back), rotated by yaw
+        // exactly like the thirdPerson offset below.
+        const fpo = firstPersonOffset;
+        const fpCos = Math.cos(curYaw);
+        const fpSin = Math.sin(curYaw);
+        const fpOffX = fpo.x * fpCos + fpo.z * fpSin;
+        const fpOffZ = -fpo.x * fpSin + fpo.z * fpCos;
+        camera.position.set(
+          curX + backX + fpOffX,
+          curY + fpo.y,
+          curZ + backZ + fpOffZ,
+        );
         camera.rotation.set(cameraPitch, curYaw, 0, "YXZ"); // look down slightly to see floor!
       } else if (cameraMode === "thirdPerson" || cameraMode === "topDown") {
           const offY = cameraMode === "topDown" ? topDownHeight : cameraOffset.y
@@ -3857,6 +3890,13 @@ export function createDungeonRenderer(
     },
     setCameraPitch(radians) {
       cameraPitch = radians;
+    },
+    setFirstPersonOffset(offset) {
+      firstPersonOffset = {
+        x: offset.x === undefined ? firstPersonOffset.x : finiteOr0(offset.x),
+        y: offset.y === undefined ? firstPersonOffset.y : finiteOr0(offset.y),
+        z: offset.z === undefined ? firstPersonOffset.z : finiteOr0(offset.z),
+      };
     },
     setCameraTarget(x, z) {
       cameraTargetOverride = { x, z };
