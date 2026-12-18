@@ -594,6 +594,18 @@ export type DungeonRenderer = {
         z: number;
     }>): void;
     /**
+     * The camera's current tweened base position and yaw, as used by the
+     * `'firstPerson'` camera before the pullback and `firstPersonOffset`: the
+     * party's moving position in world units (`x`, `z`) and its yaw in radians.
+     * Follows the move and turn tweens frame by frame, so something placed from
+     * it each frame stays in step with the camera. Returns a fresh object.
+     */
+    getCameraPosition(): {
+        x: number;
+        z: number;
+        yaw: number;
+    };
+    /**
      * Set an explicit camera target cell for `'thirdPerson'`/`'topDown'`
      * modes, overriding auto-follow of the player. Call `followPlayer()` to
      * resume auto-following. No effect in `'firstPerson'` or `'free'` modes.

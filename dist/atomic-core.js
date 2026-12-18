@@ -9586,6 +9586,13 @@ function createDungeonRenderer(element, game, options = {}) {
 		setCameraPitch(radians) {
 			cameraPitch = radians;
 		},
+		getCameraPosition() {
+			return {
+				x: curX,
+				z: curZ,
+				yaw: curYaw
+			};
+		},
 		setFirstPersonOffset(offset) {
 			firstPersonOffset = {
 				x: offset.x === void 0 ? firstPersonOffset.x : finiteOr0(offset.x),
@@ -10726,7 +10733,7 @@ function stripNonSerializable(opts) {
 */
 function exportDungeonMap(dungeon, options) {
 	return {
-		version: "1.0.23",
+		version: "1.0.24",
 		exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 		...options.meta !== void 0 ? { meta: options.meta } : {},
 		generatorOptions: options.generatorOptions,
