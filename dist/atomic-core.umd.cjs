@@ -11014,7 +11014,7 @@ void main() {
 	*/
 	function exportDungeonMap(dungeon, options) {
 		return {
-			version: "1.0.26",
+			version: "1.0.27",
 			exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...options.meta !== void 0 ? { meta: options.meta } : {},
 			generatorOptions: options.generatorOptions,
@@ -11097,6 +11097,21 @@ void main() {
 	var LEVEL_TICK_DT = 1 / 300;
 	/** How much mass a cell needs before a renderer should draw it as fluid at all. */
 	var FLUID_VISIBLE_THRESHOLD = .01;
+	/** Default number of drawn water levels per floor step (Dwarf Fortress's 1-7). */
+	var DEFAULT_FLUID_LEVELS_PER_STEP = 7;
+	/**
+	* A cell's drawn water level: whole levels, `levelsPerStep` per floor step
+	* (one unit of mass). 0 when the cell is dry (at or below
+	* `FLUID_VISIBLE_THRESHOLD`), otherwise `max(1, round(mass * levelsPerStep))`,
+	* so any visible fluid is at least level 1. A cell holding one full step
+	* (`MAX_MASS`) is level `levelsPerStep`; deeper water (pits) counts on past it.
+	* The voxel surface (`createVoxelFluidSurface`) draws with this same rounding,
+	* so gameplay that goes by it matches what is on screen.
+	*/
+	function fluidLevel(mass, levelsPerStep = 7) {
+		if (!(mass > .01)) return 0;
+		return Math.max(1, Math.round(mass * levelsPerStep));
+	}
 	/**
 	* Only cells strictly below this mass evaporate — this is what distinguishes
 	* "spread too thin to collect" from an actual pool: a pool's low point holds
@@ -11984,7 +11999,538 @@ void main() {
 		};
 	}
 	//#endregion
+	//#region src/lib/rendering/fluidVoxels.ts
+	/** Most bands a voxel fluid look may have; more are cut off with a warning. */
+	var MAX_VOXEL_BANDS = 8;
+	/** Most flow frames a band may have; more are cut off with a warning. */
+	var MAX_VOXEL_FRAMES = 8;
+	/**
+	* Sorts bands by `fromLevel` (whole numbers, at least 1), forces the first to
+	* 1, drops bands with no frames and repeated `fromLevel`s, and caps bands at
+	* `MAX_VOXEL_BANDS` and frames at `MAX_VOXEL_FRAMES` (`onTooMany` is called
+	* once when anything is cut).
+	*/
+	function normaliseVoxelBands(bands, onTooMany) {
+		if (!bands) return [];
+		let cut = false;
+		const sorted = bands.filter((b) => b && Array.isArray(b.frames) && b.frames.some((f) => typeof f === "string" && f)).map((b) => {
+			const frames = b.frames.filter((f) => typeof f === "string" && f);
+			if (frames.length > 8) cut = true;
+			return {
+				fromLevel: Number.isFinite(b.fromLevel) ? Math.max(1, Math.round(b.fromLevel)) : 1,
+				frames: frames.slice(0, 8)
+			};
+		}).sort((a, b) => a.fromLevel - b.fromLevel);
+		if (sorted.length > 0) sorted[0].fromLevel = 1;
+		const out = [];
+		for (const b of sorted) {
+			if (out.length > 0 && b.fromLevel === out[out.length - 1].fromLevel) continue;
+			if (out.length === 8) {
+				cut = true;
+				break;
+			}
+			out.push(b);
+		}
+		if (cut) onTooMany?.();
+		return out;
+	}
+	var VOXEL_VERT = `
+attribute vec3 aColor;
+attribute float aShade;
+// -1 hidden, 0 textured top, 1 flat colour (sides, and tops without a texture).
+attribute float aKind;
+
+varying vec2 vUv;
+varying vec3 vColor;
+varying float vShade;
+varying float vKind;
+varying float vFogDist;
+varying vec3 vViewPos;
+
+void main() {
+  vUv = uv;
+  vColor = aColor;
+  vShade = aShade;
+  vKind = aKind;
+  vec4 eyePos = modelViewMatrix * vec4(position, 1.0);
+  vViewPos = eyePos.xyz;
+  vFogDist = length(eyePos.xyz);
+  gl_Position = aKind < -0.5 ? vec4(2.0, 2.0, 2.0, 1.0) : projectionMatrix * eyePos;
+}
+`;
+	var VOXEL_FRAG = `
+#include <common>
+#include <lights_pars_begin>
+
+uniform sampler2D uAtlas;
+uniform float uHasAtlas;
+uniform float uSurfaceLight;
+uniform vec3 uFogColor;
+uniform float uFogNear;
+uniform float uFogFar;
+// Marker for headless shader checks: the voxel fluid surface.
+uniform float uVoxelShade;
+
+varying vec2 vUv;
+varying vec3 vColor;
+varying float vShade;
+varying float vKind;
+varying float vFogDist;
+varying vec3 vViewPos;
+
+void main() {
+  if (vKind < -0.5) discard;
+  vec3 color = vColor;
+  if (vKind < 0.5 && uHasAtlas > 0.5) {
+    vec4 texel = texture2D(uAtlas, vUv);
+    if (texel.a < 0.5) discard;
+    color = mix(texel.rgb, vColor, vShade);
+  }
+  color *= uSurfaceLight * uVoxelShade;
+  {
+    vec3 lightAccum = ambientLightColor;
+    #if NUM_POINT_LIGHTS > 0
+      for (int i = 0; i < NUM_POINT_LIGHTS; i++) {
+        vec3  lVec  = pointLights[i].position - vViewPos;
+        float atten = getDistanceAttenuation(
+          length(lVec), pointLights[i].distance, pointLights[i].decay);
+        lightAccum += pointLights[i].color * atten;
+      }
+    #endif
+    color *= lightAccum;
+  }
+  float fogFactor = smoothstep(uFogNear, uFogFar, vFogDist);
+  gl_FragColor = vec4(mix(color, uFogColor, fogFactor), 1.0);
+}
+`;
+	/** Grid offsets N, S, W, E (matching fluid.ts's neighbour order). */
+	var DX = [
+		0,
+		0,
+		-1,
+		1
+	];
+	var DZ = [
+		-1,
+		1,
+		0,
+		0
+	];
+	/**
+	* Adds a voxel fluid surface to `renderer.scene` for `field` (see the file
+	* header). Cell (x, z) covers `[x*tileSize, (x+1)*tileSize] x
+	* [z*tileSize, (z+1)*tileSize]`, matching the dungeon, and its top sits at
+	* `(floorElevation + level / levelsPerStep) * worldUnitsPerStep`.
+	*/
+	function createVoxelFluidSurface(renderer, field, options) {
+		const { width, height } = field;
+		const tileSize = options.tileSize;
+		const levelsPerStep = Math.max(1, Math.round(options.levelsPerStep ?? 7));
+		const worldUnitsPerStep = options.worldUnitsPerStep ?? tileSize * .5;
+		const clock = options.clock ?? (() => performance.now());
+		const sideShade = options.sideShade ?? .7;
+		const stagger = options.stagger ?? true;
+		const packed = options.packedAtlas;
+		const SOLID_INSET = tileSize * .002;
+		const warned = /* @__PURE__ */ new Set();
+		const warnOnce = (key, msg) => {
+			if (warned.has(key)) return;
+			warned.add(key);
+			console.warn(msg);
+		};
+		let atlasTex = null;
+		let texelU = 0;
+		let texelV = 0;
+		function ensureAtlasTexture() {
+			if (atlasTex || !packed) return;
+			const canvas = packed.texture;
+			atlasTex = new three.CanvasTexture(canvas);
+			atlasTex.magFilter = three.NearestFilter;
+			atlasTex.minFilter = three.NearestFilter;
+			atlasTex.generateMipmaps = false;
+			atlasTex.needsUpdate = true;
+			texelU = 1 / canvas.width;
+			texelV = 1 / canvas.height;
+		}
+		const averageCache = /* @__PURE__ */ new Map();
+		function frameAverage(name, sprite) {
+			if (averageCache.has(name)) return averageCache.get(name);
+			let result = null;
+			try {
+				const canvas = packed.texture;
+				const ctx = canvas.getContext("2d");
+				if (ctx) {
+					const x = Math.round(sprite.uvX * canvas.width);
+					const y = Math.round(sprite.uvY * canvas.height);
+					const w = Math.max(1, Math.round(sprite.uvW * canvas.width));
+					const h = Math.max(1, Math.round(sprite.uvH * canvas.height));
+					const data = ctx.getImageData(x, y, w, h).data;
+					let r = 0;
+					let g = 0;
+					let b = 0;
+					let n = 0;
+					for (let p = 0; p < data.length; p += 4) {
+						if (data[p + 3] < 128) continue;
+						r += data[p];
+						g += data[p + 1];
+						b += data[p + 2];
+						n++;
+					}
+					if (n > 0) result = [
+						r / n / 255,
+						g / n / 255,
+						b / n / 255
+					];
+				}
+			} catch {
+				result = null;
+			}
+			averageCache.set(name, result);
+			return result;
+		}
+		const looks = /* @__PURE__ */ new Map();
+		const FLAT_GREY = {
+			shade: [
+				.5,
+				.5,
+				.5
+			],
+			shadeOpacity: 0,
+			frameMs: 0,
+			bands: []
+		};
+		function resolveLook(id, look) {
+			const shade = [
+				look.shadeColor[0],
+				look.shadeColor[1],
+				look.shadeColor[2]
+			];
+			const shadeOpacity = Math.max(0, Math.min(1, look.shadeOpacity ?? 0));
+			const frameMs = Math.max(0, look.frameMs ?? 400);
+			const bands = normaliseVoxelBands(look.bands, () => console.warn(`createVoxelFluidSurface: fluid type ${id} has more than 8 bands or 8 frames in a band; the rest are ignored.`));
+			if (bands.length > 0 && !packed) warnOnce("noatlas", "createVoxelFluidSurface: band frames need options.packedAtlas; drawing flat colour.");
+			if (bands.length > 0 && packed) ensureAtlasTexture();
+			return {
+				shade,
+				shadeOpacity,
+				frameMs,
+				bands: bands.map((band) => {
+					const rects = band.frames.map((name) => {
+						const sprite = packed?.getByName(name);
+						if (!sprite) {
+							if (packed) warnOnce(`tile:${name}`, `createVoxelFluidSurface: atlas has no frame "${name}"; it draws flat colour.`);
+							return null;
+						}
+						return spriteToUvRect(sprite);
+					});
+					let side = shade;
+					if (shadeOpacity <= 0 && packed) {
+						const sprite = packed.getByName(band.frames[0]);
+						const avg = sprite ? frameAverage(band.frames[0], sprite) : null;
+						if (avg) side = avg;
+					}
+					return {
+						fromLevel: band.fromLevel,
+						rects,
+						side
+					};
+				})
+			};
+		}
+		for (const [idStr, look] of Object.entries(options.looks)) {
+			const id = Number(idStr);
+			if (id > 0 && look) looks.set(id, resolveLook(id, look));
+		}
+		const cells = [];
+		for (let i = 0; i < width * height; i++) if (!field.isSolid[i]) cells.push(i);
+		const cellCount = cells.length;
+		const quadCount = cellCount * 5;
+		const positions = new Float32Array(quadCount * 4 * 3);
+		const uvs = new Float32Array(quadCount * 4 * 2);
+		const colors = new Float32Array(quadCount * 4 * 3);
+		const shades = new Float32Array(quadCount * 4);
+		const kinds = new Float32Array(quadCount * 4).fill(-1);
+		const indices = new Uint32Array(quadCount * 6);
+		for (let q = 0; q < quadCount; q++) {
+			const v = q * 4;
+			indices.set([
+				v,
+				v + 1,
+				v + 2,
+				v,
+				v + 2,
+				v + 3
+			], q * 6);
+		}
+		const neighbours = new Int32Array(cellCount * 4);
+		const phase = new Float32Array(cellCount);
+		for (let c = 0; c < cellCount; c++) {
+			const i = cells[c];
+			const x = i % width;
+			const z = (i - x) / width;
+			for (let n = 0; n < 4; n++) {
+				const nx = x + DX[n];
+				const nz = z + DZ[n];
+				const j = nz * width + nx;
+				neighbours[c * 4 + n] = nx < 0 || nx >= width || nz < 0 || nz >= height || field.isSolid[j] ? -1 : j;
+			}
+			if (stagger) {
+				let h = (Math.imul(x, 73856093) ^ Math.imul(z, 19349663)) >>> 0;
+				h = Math.imul(h ^ h >>> 15, 739982445) >>> 0;
+				h = (h ^ h >>> 12) >>> 0;
+				phase[c] = h / 4294967296;
+			}
+			const x0 = x * tileSize;
+			const x1 = x0 + tileSize;
+			const z0 = z * tileSize;
+			const z1 = z0 + tileSize;
+			positions.set([
+				x0,
+				0,
+				z0,
+				x1,
+				0,
+				z0,
+				x1,
+				0,
+				z1,
+				x0,
+				0,
+				z1
+			], c * 5 * 12);
+		}
+		const geometry = new three.BufferGeometry();
+		const posAttr = new three.BufferAttribute(positions, 3);
+		const uvAttr = new three.BufferAttribute(uvs, 2);
+		const colorAttr = new three.BufferAttribute(colors, 3);
+		const shadeAttr = new three.BufferAttribute(shades, 1);
+		const kindAttr = new three.BufferAttribute(kinds, 1);
+		geometry.setAttribute("position", posAttr);
+		geometry.setAttribute("uv", uvAttr);
+		geometry.setAttribute("aColor", colorAttr);
+		geometry.setAttribute("aShade", shadeAttr);
+		geometry.setAttribute("aKind", kindAttr);
+		geometry.setIndex(new three.BufferAttribute(indices, 1));
+		geometry.boundingSphere = new three.Sphere(new three.Vector3(width * tileSize / 2, 0, height * tileSize / 2), Math.hypot(width * tileSize, height * tileSize, worldUnitsPerStep * 64));
+		const fogColor = new three.Color(options.fogColor ?? 0);
+		const ownUniforms = {
+			uAtlas: { value: atlasTex },
+			uHasAtlas: { value: atlasTex ? 1 : 0 },
+			uSurfaceLight: { value: options.surfaceLight ?? .85 },
+			uFogColor: { value: fogColor },
+			uFogNear: { value: options.fogNear ?? tileSize * 6 },
+			uFogFar: { value: options.fogFar ?? tileSize * 16 },
+			uVoxelShade: { value: 1 }
+		};
+		const material = new three.ShaderMaterial({
+			vertexShader: VOXEL_VERT,
+			fragmentShader: VOXEL_FRAG,
+			lights: true,
+			uniforms: {
+				...three.UniformsUtils.clone(three.UniformsLib.lights),
+				...ownUniforms
+			},
+			side: three.DoubleSide
+		});
+		const mesh = new three.Mesh(geometry, material);
+		renderer.scene.add(mesh);
+		const cellLook = new Array(cellCount).fill(null);
+		const cellBand = new Array(cellCount).fill(null);
+		const cellFrame = new Int16Array(cellCount).fill(-1);
+		let animated = [];
+		/** Writes a cell's top uvs for `frame`, and whether the top is textured (an unknown frame draws flat). */
+		function writeTopUv(c, frame) {
+			const band = cellBand[c];
+			const rect = band && atlasTex ? band.rects[frame] : null;
+			const base = c * 5 * 8;
+			const v0 = c * 5 * 4;
+			kinds.fill(rect ? 0 : 1, v0, v0 + 4);
+			shades.fill(rect ? cellLook[c].shadeOpacity : 1, v0, v0 + 4);
+			if (!rect) {
+				uvs.fill(0, base, base + 8);
+				return;
+			}
+			const ex = texelU * .01;
+			const ey = texelV * .01;
+			const u0 = rect.x + ex;
+			const u1 = rect.x + rect.w - ex;
+			const vTop = rect.y + rect.h - ey;
+			const vBot = rect.y + ey;
+			uvs.set([
+				u0,
+				vTop,
+				u1,
+				vTop,
+				u1,
+				vBot,
+				u0,
+				vBot
+			], base);
+		}
+		function frameAt(c, now) {
+			const look = cellLook[c];
+			const n = cellBand[c].rects.length;
+			if (n <= 1 || look.frameMs <= 0) return 0;
+			return (Math.floor(now / look.frameMs + phase[c] * n) % n + n) % n;
+		}
+		function topY(i, level) {
+			return (field.floorElevation[i] + level / levelsPerStep) * worldUnitsPerStep;
+		}
+		const levels = new Int32Array(width * height);
+		function sync() {
+			for (let c = 0; c < cellCount; c++) levels[cells[c]] = fluidLevel(field.mass[cells[c]], levelsPerStep);
+			const now = clock();
+			animated = [];
+			for (let c = 0; c < cellCount; c++) {
+				const i = cells[c];
+				const level = levels[i];
+				const quad0 = c * 5;
+				if (level === 0) {
+					kinds.fill(-1, quad0 * 4, quad0 * 4 + 20);
+					cellLook[c] = null;
+					cellBand[c] = null;
+					cellFrame[c] = -1;
+					continue;
+				}
+				const look = looks.get(field.cellType[i]) ?? FLAT_GREY;
+				let band = null;
+				for (const b of look.bands) if (b.fromLevel <= level) band = b;
+				cellLook[c] = look;
+				cellBand[c] = band;
+				const top = topY(i, level);
+				const floor = field.floorElevation[i] * worldUnitsPerStep;
+				for (let v = 0; v < 4; v++) positions[(quad0 * 4 + v) * 3 + 1] = top;
+				for (let v = 0; v < 4; v++) colors.set(look.shade, (quad0 * 4 + v) * 3);
+				const frame = band ? frameAt(c, now) : 0;
+				cellFrame[c] = band ? frame : -1;
+				writeTopUv(c, frame);
+				if (band && band.rects.length > 1 && look.frameMs > 0) animated.push(c);
+				const sideBase = band && look.shadeOpacity <= 0 ? band.side : look.shade;
+				const sr = sideBase[0] * sideShade;
+				const sg = sideBase[1] * sideShade;
+				const sb = sideBase[2] * sideShade;
+				const x = i % width;
+				const z = (i - x) / width;
+				const x0 = x * tileSize;
+				const x1 = x0 + tileSize;
+				const z0 = z * tileSize;
+				const z1 = z0 + tileSize;
+				for (let n = 0; n < 4; n++) {
+					const q = quad0 + 1 + n;
+					const nb = neighbours[c * 4 + n];
+					const across = nb < 0 ? floor : levels[nb] > 0 ? topY(nb, levels[nb]) : field.floorElevation[nb] * worldUnitsPerStep;
+					const bottom = Math.max(across, floor);
+					if (top - bottom <= 1e-6) {
+						kinds.fill(-1, q * 4, q * 4 + 4);
+						continue;
+					}
+					const inset = nb < 0 ? SOLID_INSET : 0;
+					let ax, az, bx, bz;
+					if (n === 0) [ax, az, bx, bz] = [
+						x0,
+						z0 + inset,
+						x1,
+						z0 + inset
+					];
+					else if (n === 1) [ax, az, bx, bz] = [
+						x0,
+						z1 - inset,
+						x1,
+						z1 - inset
+					];
+					else if (n === 2) [ax, az, bx, bz] = [
+						x0 + inset,
+						z0,
+						x0 + inset,
+						z1
+					];
+					else [ax, az, bx, bz] = [
+						x1 - inset,
+						z0,
+						x1 - inset,
+						z1
+					];
+					positions.set([
+						ax,
+						top,
+						az,
+						bx,
+						top,
+						bz,
+						bx,
+						bottom,
+						bz,
+						ax,
+						bottom,
+						az
+					], q * 12);
+					for (let v = 0; v < 4; v++) {
+						const k = q * 4 + v;
+						kinds[k] = 1;
+						shades[k] = 1;
+						colors[k * 3] = sr;
+						colors[k * 3 + 1] = sg;
+						colors[k * 3 + 2] = sb;
+					}
+				}
+			}
+			ownUniforms.uAtlas.value = atlasTex;
+			ownUniforms.uHasAtlas.value = atlasTex ? 1 : 0;
+			posAttr.needsUpdate = true;
+			uvAttr.needsUpdate = true;
+			colorAttr.needsUpdate = true;
+			shadeAttr.needsUpdate = true;
+			kindAttr.needsUpdate = true;
+		}
+		mesh.onBeforeRender = () => {
+			if (animated.length === 0) return;
+			const now = clock();
+			let dirty = false;
+			for (const c of animated) {
+				const f = frameAt(c, now);
+				if (f === cellFrame[c]) continue;
+				cellFrame[c] = f;
+				writeTopUv(c, f);
+				dirty = true;
+			}
+			if (dirty) {
+				uvAttr.needsUpdate = true;
+				kindAttr.needsUpdate = true;
+				shadeAttr.needsUpdate = true;
+			}
+		};
+		sync();
+		return {
+			mesh,
+			material,
+			sync,
+			setLook(typeId, look) {
+				if (typeId <= 0) return;
+				if (look) looks.set(typeId, resolveLook(typeId, look));
+				else looks.delete(typeId);
+				sync();
+			},
+			setFog(color, near, far) {
+				fogColor.set(color);
+				ownUniforms.uFogNear.value = near;
+				ownUniforms.uFogFar.value = far;
+			},
+			setSurfaceLight(value) {
+				ownUniforms.uSurfaceLight.value = value;
+			},
+			remove() {
+				renderer.scene.remove(mesh);
+				geometry.dispose();
+				material.dispose();
+				atlasTex?.dispose();
+				atlasTex = null;
+				ownUniforms.uAtlas.value = null;
+			}
+		};
+	}
+	//#endregion
 	exports.BILLBOARD_EFFECT_MAX_MARGIN = BILLBOARD_EFFECT_MAX_MARGIN;
+	exports.DEFAULT_FLUID_LEVELS_PER_STEP = DEFAULT_FLUID_LEVELS_PER_STEP;
 	exports.DEFAULT_PALETTE_LEVELS = DEFAULT_PALETTE_LEVELS;
 	exports.DEFAULT_STEP_HEIGHT = DEFAULT_STEP_HEIGHT;
 	exports.DEFAULT_VARIANT_PATTERN = DEFAULT_VARIANT_PATTERN;
@@ -11995,6 +12541,8 @@ void main() {
 	exports.IS_WALKABLE = IS_WALKABLE;
 	exports.MAX_FLUID_BANDS = MAX_FLUID_BANDS;
 	exports.MAX_MASS = MAX_MASS;
+	exports.MAX_VOXEL_BANDS = MAX_VOXEL_BANDS;
+	exports.MAX_VOXEL_FRAMES = MAX_VOXEL_FRAMES;
 	exports.PALETTE_CHECK_MAX_COLORS = PALETTE_CHECK_MAX_COLORS;
 	exports.THEMES = THEMES;
 	exports.THEME_KEYS = THEME_KEYS;
@@ -12022,6 +12570,7 @@ void main() {
 	exports.createItem = createItem;
 	exports.createParticleLayer = createParticleLayer;
 	exports.createParticleSim = createParticleSim;
+	exports.createVoxelFluidSurface = createVoxelFluidSurface;
 	exports.createWebSocketTransport = createWebSocketTransport;
 	exports.dungeonMapFromJson = dungeonMapFromJson;
 	exports.dungeonMapToJson = dungeonMapToJson;
@@ -12037,6 +12586,7 @@ void main() {
 	exports.fluidCellAt = fluidCellAt;
 	exports.fluidDepthAt = fluidDepthAt;
 	exports.fluidFieldFromDungeon = fluidFieldFromDungeon;
+	exports.fluidLevel = fluidLevel;
 	exports.generateCellularDungeon = generateCellularDungeon;
 	exports.getTheme = getTheme;
 	exports.hasBillboardEffect = hasBillboardEffect;
@@ -12050,6 +12600,7 @@ void main() {
 	exports.loadTextureAtlas = loadTextureAtlas;
 	exports.loadTiledMap = loadTiledMap;
 	exports.makeRng = makeRng;
+	exports.normaliseVoxelBands = normaliseVoxelBands;
 	exports.packedAtlasResolver = packedAtlasResolver;
 	exports.parseHexColor = parseHexColor;
 	exports.parsePaletteColors = parsePaletteColors;

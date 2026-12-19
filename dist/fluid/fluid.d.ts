@@ -106,6 +106,18 @@ export declare const MAX_MASS = 1;
 export declare const DEFAULT_STEP_HEIGHT = 1;
 /** How much mass a cell needs before a renderer should draw it as fluid at all. */
 export declare const FLUID_VISIBLE_THRESHOLD = 0.01;
+/** Default number of drawn water levels per floor step (Dwarf Fortress's 1-7). */
+export declare const DEFAULT_FLUID_LEVELS_PER_STEP = 7;
+/**
+ * A cell's drawn water level: whole levels, `levelsPerStep` per floor step
+ * (one unit of mass). 0 when the cell is dry (at or below
+ * `FLUID_VISIBLE_THRESHOLD`), otherwise `max(1, round(mass * levelsPerStep))`,
+ * so any visible fluid is at least level 1. A cell holding one full step
+ * (`MAX_MASS`) is level `levelsPerStep`; deeper water (pits) counts on past it.
+ * The voxel surface (`createVoxelFluidSurface`) draws with this same rounding,
+ * so gameplay that goes by it matches what is on screen.
+ */
+export declare function fluidLevel(mass: number, levelsPerStep?: number): number;
 export interface CreateFluidFieldOptions {
     isSolid?: Uint8Array;
     floorElevation?: Float32Array;
