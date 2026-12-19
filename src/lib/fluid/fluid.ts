@@ -194,6 +194,23 @@ const LEVEL_TICK_DT = 1 / LEVEL_TICK_HZ;
 /** How much mass a cell needs before a renderer should draw it as fluid at all. */
 export const FLUID_VISIBLE_THRESHOLD = 0.01;
 
+/** Default number of drawn water levels per floor step (Dwarf Fortress's 1-7). */
+export const DEFAULT_FLUID_LEVELS_PER_STEP = 7;
+
+/**
+ * A cell's drawn water level: whole levels, `levelsPerStep` per floor step
+ * (one unit of mass). 0 when the cell is dry (at or below
+ * `FLUID_VISIBLE_THRESHOLD`), otherwise `max(1, round(mass * levelsPerStep))`,
+ * so any visible fluid is at least level 1. A cell holding one full step
+ * (`MAX_MASS`) is level `levelsPerStep`; deeper water (pits) counts on past it.
+ * The voxel surface (`createVoxelFluidSurface`) draws with this same rounding,
+ * so gameplay that goes by it matches what is on screen.
+ */
+export function fluidLevel(mass: number, levelsPerStep: number = DEFAULT_FLUID_LEVELS_PER_STEP): number {
+  if (!(mass > FLUID_VISIBLE_THRESHOLD)) return 0;
+  return Math.max(1, Math.round(mass * levelsPerStep));
+}
+
 /**
  * Only cells strictly below this mass evaporate — this is what distinguishes
  * "spread too thin to collect" from an actual pool: a pool's low point holds

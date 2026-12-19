@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>atomic-core — Voxel Fluid Example</title>
+        <link rel="stylesheet" href="../basic/styles.css" />
+        <!-- Reuses the .lighting-row/.tip slider styling defined alongside
+             the ambient-occlusion example rather than duplicating it here. -->
+        <link rel="stylesheet" href="../ambient-occlusion/styles.css" />
+        <style>
+            #fluid-controls {
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+                border-top: 1px solid var(--border);
+                padding-top: 12px;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="sidebar">
+            <h1>fluid (voxel)</h1>
+            <div id="stats">
+                HP: <span id="hp">—</span><br />
+                Turn: <span id="turn">0</span><br />
+                Pos: <span id="pos">—</span>
+            </div>
+            <div id="log"></div>
+            <div id="fluid-controls">
+                <div class="lighting-row">
+                    <label for="shade-slider">Water shade <span class="tip" title="How strongly the shade colour is mixed over the top texture. 0 = texture only.">?</span></label>
+                    <input id="shade-slider" type="range" min="0" max="1" step="0.01" value="0.3" />
+                    <span id="shade-value">0.30</span>
+                </div>
+                <div class="lighting-row">
+                    <label for="speed-slider">Flow ms <span class="tip" title="Milliseconds per flow frame. 0 = still.">?</span></label>
+                    <input id="speed-slider" type="range" min="0" max="1500" step="50" value="400" />
+                    <span id="speed-value">400</span>
+                </div>
+            </div>
+            <div id="controls">
+                WASD / Arrow keys — move<br />
+                Q / E — turn left / right<br />
+                Space — wait<br />
+                1 — pour water<br />
+                2 — pour lava<br />
+                3 — pour sand (static)<br />
+                <br />
+                Voxel water: whole levels (7 per<br />
+                floor step), sharp cliffs, top<br />
+                textures by level, flow frames.
+            </div>
+        </div>
+
+        <div id="canvas-wrap">
+            <div id="viewport"></div>
+        </div>
+
+        <!-- Expose THREE as a global from the local ESM build -->
+        <script type="module">
+            import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.183.2/build/three.module.js";
+            window.THREE = THREE;
+        </script>
+        <script src="../../../dist/atomic-core.iife.js" defer></script>
+        <script src="./fluid.js" defer></script>
+    </body>
+</html>
