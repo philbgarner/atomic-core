@@ -87,11 +87,12 @@ let prepared = false;
 const WATER_LOOK = {
   bands: [
     { fromLevel: 1, frames: ["concrete_stone.png"] },
-    { fromLevel: 5, frames: ["plank_floor_wood.png", "jacobean_wainscoting_wood.png"] },
-    { fromLevel: 12, frames: ["water_4.png", "water_2vertical.png", "water_2horizontal.png"] },
+    { fromLevel: 5, frames: ["plank_floor_wood.png", "jacobean_wainscoting_wood.png"], color: [0.7, 0.85, 1] },
+    { fromLevel: 12, frames: ["water_4.png", "water_2vertical.png", "water_2horizontal.png"], color: [0.6, 0.8, 1] },
   ],
-  shadeColor: [0.2, 0.4, 0.9],
-  shadeOpacity: 0.3,
+  // The background beneath the glyphs: shows where a frame's pixels are transparent.
+  shadeColor: [0.1, 0.25, 0.7],
+  shadeOpacity: 0.6,
   frameMs: 400,
 };
 const LAVA_LOOK = { shadeColor: [0.95, 0.35, 0.08] };

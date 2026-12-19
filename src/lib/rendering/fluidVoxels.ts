@@ -14,13 +14,15 @@
 //   type's look maps level ranges to bands (`fromLevel`), and each band can
 //   hold several frames that the top cycles through every `frameMs` (the
 //   "flow" animation), staggered per cell so cells don't all swap at once.
-// - An optional shade colour is mixed over the texture at `shadeOpacity`. A
-//   type with no bands draws flat shade colour.
+// - Each band has a foreground colour that tints its glyph (texel x colour,
+//   default white). An optional shade colour is the background drawn beneath
+//   the glyph: top texels with alpha below 0.5 show the shade at
+//   `shadeOpacity`, or are cut out when there is no shade (so a glyph on a
+//   transparent background shows the floor between its strokes). A type with
+//   no bands draws flat shade colour at `shadeOpacity` (flat grey without one).
 // - Sides are plain colour (the shade colour, or the band's first frame's
-//   average colour), darkened by `sideShade`.
-// - Opaque: top texels with alpha below 0.5 are cut out (so a glyph on a
-//   transparent background shows the floor between its strokes); nothing
-//   fades with depth. Lit like a shaded floor (surface light x (ambient +
+//   average colour times its foreground colour), darkened by `sideShade`.
+// - Glyph pixels and sides are opaque; nothing fades with depth. Lit like a shaded floor (surface light x (ambient +
 //   point lights)), then fogged.
 //
 // The band and frame are picked on the CPU and written into a per-vertex
@@ -48,6 +50,8 @@ export interface VoxelFluidBand {
    * cell uses the last band whose `fromLevel` is at or below its level.
    */
   fromLevel: number;
+  /** Foreground colour, 0-1 RGB, multiplied with the frames' texels (tints a glyph). Default white. */
+  color?: [number, number, number];
   /**
    * `PackedAtlas` sprite names, cycled every `VoxelFluidLook.frameMs` (rotation
    * 0 only; rotated sprites are sampled unrotated). One frame = a still top.
@@ -58,11 +62,15 @@ export interface VoxelFluidBand {
 
 /** How one fluid type looks on the voxel surface. */
 export interface VoxelFluidLook {
-  /** Level ranges with their top frames. None = flat `shadeColor` blocks. */
+  /** Level ranges with their top frames. None = flat `shadeColor` blocks (flat grey without a shade). */
   bands?: VoxelFluidBand[];
-  /** Shade colour, 0-1 RGB: mixed over the texture, and the flat colour without bands. */
-  shadeColor: [number, number, number];
-  /** How strongly `shadeColor` is mixed over the texture, 0-1. Default 0. */
+  /**
+   * Shade (background) colour, 0-1 RGB, drawn beneath the glyph where its
+   * texels are transparent, and the flat colour without bands. Absent or null =
+   * no background: transparent texels are cut out.
+   */
+  shadeColor?: [number, number, number] | null;
+  /** The shade's opacity, 0-1. Default 1. */
   shadeOpacity?: number;
   /** Milliseconds per flow frame. 0 = still (first frame only). Default 400. */
   frameMs?: number;
@@ -111,7 +119,7 @@ export interface VoxelFluidSurfaceHandle {
 
 /**
  * Sorts bands by `fromLevel` (whole numbers, at least 1), forces the first to
- * 1, drops bands with no frames and repeated `fromLevel`s, and caps bands at
+ * 1, keeps a valid foreground `color`, drops bands with no frames and repeated `fromLevel`s, and caps bands at
  * `MAX_VOXEL_BANDS` and frames at `MAX_VOXEL_FRAMES` (`onTooMany` is called
  * once when anything is cut).
  */
@@ -127,7 +135,8 @@ export function normaliseVoxelBands(
       const frames = b.frames.filter((f) => typeof f === "string" && f);
       if (frames.length > MAX_VOXEL_FRAMES) cut = true;
       const from = Number.isFinite(b.fromLevel) ? Math.max(1, Math.round(b.fromLevel)) : 1;
-      return { fromLevel: from, frames: frames.slice(0, MAX_VOXEL_FRAMES) };
+      const color = Array.isArray(b.color) && b.color.length === 3 && b.color.every((v) => Number.isFinite(v)) ? b.color : undefined;
+      return { fromLevel: from, frames: frames.slice(0, MAX_VOXEL_FRAMES), ...(color ? { color: [color[0], color[1], color[2]] as [number, number, number] } : {}) };
     })
     .sort((a, b) => a.fromLevel - b.fromLevel);
   if (sorted.length > 0) sorted[0]!.fromLevel = 1;
@@ -146,12 +155,16 @@ export function normaliseVoxelBands(
 
 const VOXEL_VERT = /* glsl */ `
 attribute vec3 aColor;
+// Top: the shade's alpha (-1 = no shade); sides: 1.
 attribute float aShade;
+// Top: the band's foreground colour.
+attribute vec3 aFg;
 // -1 hidden, 0 textured top, 1 flat colour (sides, and tops without a texture).
 attribute float aKind;
 
 varying vec2 vUv;
 varying vec3 vColor;
+varying vec3 vFg;
 varying float vShade;
 varying float vKind;
 varying float vFogDist;
@@ -159,6 +172,7 @@ varying vec3 vViewPos;
 
 void main() {
   vUv = uv;
+  vFg = aFg;
   vColor = aColor;
   vShade = aShade;
   vKind = aKind;
@@ -184,6 +198,7 @@ uniform float uVoxelShade;
 
 varying vec2 vUv;
 varying vec3 vColor;
+varying vec3 vFg;
 varying float vShade;
 varying float vKind;
 varying float vFogDist;
@@ -191,12 +206,18 @@ varying vec3 vViewPos;
 
 void main() {
   if (vKind < -0.5) discard;
+  // Shade/background (or flat, or side) colour and its alpha.
   vec3 color = vColor;
+  float alpha = vShade;
   if (vKind < 0.5 && uHasAtlas > 0.5) {
     vec4 texel = texture2D(uAtlas, vUv);
-    if (texel.a < 0.5) discard;
-    color = mix(texel.rgb, vColor, vShade);
+    if (texel.a >= 0.5) {
+      // Glyph pixel: the texel tinted by the band's foreground colour, opaque.
+      color = texel.rgb * vFg;
+      alpha = 1.0;
+    }
   }
+  if (alpha <= 0.0) discard;
   color *= uSurfaceLight * uVoxelShade;
   {
     vec3 lightAccum = ambientLightColor;
@@ -211,7 +232,7 @@ void main() {
     color *= lightAccum;
   }
   float fogFactor = smoothstep(uFogNear, uFogFar, vFogDist);
-  gl_FragColor = vec4(mix(color, uFogColor, fogFactor), 1.0);
+  gl_FragColor = vec4(mix(color, uFogColor, fogFactor), alpha);
 }
 `;
 
@@ -223,12 +244,17 @@ interface ResolvedBand {
   fromLevel: number;
   /** UV rect per frame (GL convention); null = unknown frame, draws flat. */
   rects: ({ x: number; y: number; w: number; h: number } | null)[];
-  /** Side colour before `sideShade`: shade colour, or the first frame's average. */
+  /** Foreground colour (texel tint). */
+  fg: [number, number, number];
+  /** Side colour before `sideShade`: shade colour, or the first frame's average times `fg`. */
   side: [number, number, number];
 }
 
 interface ResolvedLook {
-  shade: [number, number, number];
+  /** Shade (background) colour, or null for none. */
+  shade: [number, number, number] | null;
+  /** The flat colour without bands, and the side colour without a band: the shade, or grey. */
+  base: [number, number, number];
   shadeOpacity: number;
   frameMs: number;
   bands: ResolvedBand[];
@@ -314,11 +340,12 @@ export function createVoxelFluidSurface(
   }
 
   const looks = new Map<number, ResolvedLook>();
-  const FLAT_GREY: ResolvedLook = { shade: [0.5, 0.5, 0.5], shadeOpacity: 0, frameMs: 0, bands: [] };
+  const GREY: [number, number, number] = [0.5, 0.5, 0.5];
+  const FLAT_GREY: ResolvedLook = { shade: null, base: GREY, shadeOpacity: 1, frameMs: 0, bands: [] };
 
   function resolveLook(id: number, look: VoxelFluidLook): ResolvedLook {
-    const shade: [number, number, number] = [look.shadeColor[0], look.shadeColor[1], look.shadeColor[2]];
-    const shadeOpacity = Math.max(0, Math.min(1, look.shadeOpacity ?? 0));
+    const shade: [number, number, number] | null = look.shadeColor ? [look.shadeColor[0], look.shadeColor[1], look.shadeColor[2]] : null;
+    const shadeOpacity = Math.max(0, Math.min(1, look.shadeOpacity ?? 1));
     const frameMs = Math.max(0, look.frameMs ?? 400);
     const bands = normaliseVoxelBands(look.bands, () =>
       console.warn(
@@ -340,15 +367,16 @@ export function createVoxelFluidSurface(
         }
         return spriteToUvRect(sprite);
       });
-      let side = shade;
-      if (shadeOpacity <= 0 && packed) {
+      const fg: [number, number, number] = band.color ? [band.color[0], band.color[1], band.color[2]] : [1, 1, 1];
+      let side: [number, number, number] = shade ?? fg;
+      if (!shade && packed) {
         const sprite = packed.getByName(band.frames[0]!);
         const avg = sprite ? frameAverage(band.frames[0]!, sprite) : null;
-        if (avg) side = avg;
+        if (avg) side = [avg[0] * fg[0], avg[1] * fg[1], avg[2] * fg[2]];
       }
-      return { fromLevel: band.fromLevel, rects, side };
+      return { fromLevel: band.fromLevel, rects, fg, side };
     });
-    return { shade, shadeOpacity, frameMs, bands: resolved };
+    return { shade, base: shade ?? GREY, shadeOpacity, frameMs, bands: resolved };
   }
 
   for (const [idStr, look] of Object.entries(options.looks)) {
@@ -365,6 +393,7 @@ export function createVoxelFluidSurface(
   const uvs = new Float32Array(quadCount * 4 * 2);
   const colors = new Float32Array(quadCount * 4 * 3);
   const shades = new Float32Array(quadCount * 4);
+  const fgs = new Float32Array(quadCount * 4 * 3).fill(1);
   const kinds = new Float32Array(quadCount * 4).fill(-1);
   const indices = new Uint32Array(quadCount * 6);
   for (let q = 0; q < quadCount; q++) {
@@ -404,11 +433,13 @@ export function createVoxelFluidSurface(
   const uvAttr = new THREE.BufferAttribute(uvs, 2);
   const colorAttr = new THREE.BufferAttribute(colors, 3);
   const shadeAttr = new THREE.BufferAttribute(shades, 1);
+  const fgAttr = new THREE.BufferAttribute(fgs, 3);
   const kindAttr = new THREE.BufferAttribute(kinds, 1);
   geometry.setAttribute("position", posAttr);
   geometry.setAttribute("uv", uvAttr);
   geometry.setAttribute("aColor", colorAttr);
   geometry.setAttribute("aShade", shadeAttr);
+  geometry.setAttribute("aFg", fgAttr);
   geometry.setAttribute("aKind", kindAttr);
   geometry.setIndex(new THREE.BufferAttribute(indices, 1));
   // Bounds cover the grid up to a generous height, since tops move every sync.
@@ -432,6 +463,9 @@ export function createVoxelFluidSurface(
     fragmentShader: VOXEL_FRAG,
     lights: true,
     uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.lights), ...ownUniforms },
+    // Glyph pixels and sides are opaque; only a translucent shade (background) blends.
+    transparent: true,
+    depthWrite: true,
     side: THREE.DoubleSide,
   });
   const mesh = new THREE.Mesh(geometry, material);
@@ -450,8 +484,11 @@ export function createVoxelFluidSurface(
     const rect = band && atlasTex ? band.rects[frame] : null;
     const base = c * 5 * 8;
     const v0 = c * 5 * 4;
+    const look = cellLook[c]!;
     kinds.fill(rect ? 0 : 1, v0, v0 + 4);
-    shades.fill(rect ? cellLook[c]!.shadeOpacity : 1, v0, v0 + 4);
+    // Textured: the shade's alpha beneath the glyph (-1: none, transparent texels cut out).
+    // Flat: the shade at its opacity, or opaque grey without a shade.
+    shades.fill(rect ? (look.shade ? look.shadeOpacity : -1) : look.shade ? look.shadeOpacity : 1, v0, v0 + 4);
     if (!rect) {
       uvs.fill(0, base, base + 8);
       return;
@@ -507,14 +544,17 @@ export function createVoxelFluidSurface(
 
       // Top quad.
       for (let v = 0; v < 4; v++) positions[(quad0 * 4 + v) * 3 + 1] = top;
-      for (let v = 0; v < 4; v++) colors.set(look.shade, (quad0 * 4 + v) * 3);
+      for (let v = 0; v < 4; v++) {
+        colors.set(look.base, (quad0 * 4 + v) * 3);
+        fgs.set(band ? band.fg : [1, 1, 1], (quad0 * 4 + v) * 3);
+      }
       const frame = band ? frameAt(c, now) : 0;
       cellFrame[c] = band ? frame : -1;
       writeTopUv(c, frame);
       if (band && band.rects.length > 1 && look.frameMs > 0) animated.push(c);
 
       // Side quads: from this top down to whatever is lower across the edge.
-      const sideBase = band && look.shadeOpacity <= 0 ? band.side : look.shade;
+      const sideBase = band ? band.side : look.base;
       const sr = sideBase[0] * sideShade;
       const sg = sideBase[1] * sideShade;
       const sb = sideBase[2] * sideShade;
@@ -556,6 +596,7 @@ export function createVoxelFluidSurface(
     uvAttr.needsUpdate = true;
     colorAttr.needsUpdate = true;
     shadeAttr.needsUpdate = true;
+    fgAttr.needsUpdate = true;
     kindAttr.needsUpdate = true;
   }
 
