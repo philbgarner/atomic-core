@@ -7,8 +7,15 @@
 // pass) and then settles to one flat surface across the steps (the damped
 // leveling pass).
 //
+// Water uses depth-banded textures (FluidDef.bands): each cell shows one
+// atlas frame picked by its water depth, so the pit's shallow rim, middle
+// ring and deep centre show three different frames. Lava has no bands and
+// keeps the plain colour + fixed ripple look. Sand is a static type: it never
+// flows. Evaporation is off, so thin residue stays. A point light over the
+// pit (with the ambient light dimmed) shows the surface's shaded lighting.
+//
 // Controls: WASD/arrows to move, Q/E to turn, 1 pours water at the
-// player's feet, 2 pours lava.
+// player's feet, 2 pours lava, 3 pours sand.
 
 const {
   createGame,
@@ -80,6 +87,7 @@ const game = createGame(document.body, {
 // ---------------------------------------------------------------------------
 
 let renderer;
+let packedAtlas = null;
 let fluidField = null;
 let fluidSurface = null;
 let prepared = false;
@@ -92,7 +100,19 @@ let prepared = false;
 const fluidProps = {
   1: { refractionIndex: 0.6, opacity: 0.85, glowColor: [0, 0, 0], glowIntensity: 0 },
   2: { refractionIndex: 0.3, opacity: 0.95, glowColor: [1, 0.35, 0.05], glowIntensity: 0.8 },
+  3: { refractionIndex: 0, opacity: 1, glowColor: [0, 0, 0], glowIntensity: 0 },
 };
+
+// Water's depth bands: frame per depth range, minDepth in floor steps
+// (fluid mass units). Deliberately very different frames so the per-cell
+// switch is easy to see; a real game would use shallow/medium/deep water art.
+const WATER_BANDS = [
+  { tile: "concrete_stone.png", minDepth: 0 },
+  { tile: "plank_floor_wood.png", minDepth: 0.5 },
+  { tile: "steel_floor_metal.png", minDepth: 1.5 },
+];
+
+const SAND = 3;
 
 game.events.on("turn", () => {
   if (prepared) return;
@@ -113,10 +133,17 @@ game.events.on("turn", () => {
       game.player.x < r.x + r.w &&
       game.player.z >= r.z &&
       game.player.z < r.z + r.h &&
-      r.w >= 5 &&
-      r.h >= 5,
+      r.w >= 9 &&
+      r.h >= 9,
   );
-  const room = spawnRoom ?? rooms.find((r) => r.type === "room" && r.w >= 7 && r.h >= 7);
+  // The three-band pool needs a pit three steps deep (a 9x9 room); fall back
+  // to the largest room if the spawn room is too small.
+  const byArea = rooms
+    .filter((r) => r.type === "room" && r.w >= 5 && r.h >= 5)
+    .sort((a, b) => b.w * b.h - a.w * a.h);
+  const room = spawnRoom ?? byArea[0];
+  // A second room holds the lava and sand, away from the pit.
+  const sideRoom = byArea.find((r) => r !== room);
 
   let pitCenter = null;
   let pitRadius = 0;
@@ -139,20 +166,43 @@ game.events.on("turn", () => {
     textures.floorHeightOffset.needsUpdate = true;
   }
 
-  fluidField = fluidFieldFromDungeon(outputs);
+  fluidField = fluidFieldFromDungeon(outputs, { evaporate: false, staticTypes: [SAND] });
   fluidSurface = createFluidSurface(renderer, fluidField, {
     tileSize: TILE_SIZE,
+    packedAtlas,
     fluidDefs: {
-      1: { name: "Water", color: [0.2, 0.45, 0.9], density: 2, ...fluidProps[1] },
+      1: { name: "Water", color: [0.75, 0.9, 1.0], density: 2, ...fluidProps[1], bands: WATER_BANDS },
       2: { name: "Lava", color: [0.95, 0.35, 0.08], density: 3, ...fluidProps[2] },
+      [SAND]: { name: "Sand", color: [0.85, 0.72, 0.45], density: 4, ...fluidProps[SAND] },
     },
   });
 
-  // Seed a splash just outside the pit's rim (one cell past pitRadius, still
-  // flat floor) so it's visible rushing downhill into the bowl on the very
-  // next fast tick rather than starting pre-settled inside it.
+  // Lava (no bands: plain colour + ripple) and a static sand heap side by
+  // side in another room.
+  if (sideRoom) {
+    placeFluidCircle(fluidField, sideRoom.cx - 1, sideRoom.cz, 1, 2, 0.6);
+    placeFluidCircle(fluidField, sideRoom.cx + 2, sideRoom.cz, 1, SAND, 0.4);
+  }
+
+  // Fill the pit to a level a quarter step below the rim: the outer ring
+  // holds 0.25 (shallow band), the next 1.25 (medium), the rest 2.25 and up
+  // (deep), one band per cell.
   if (pitCenter) {
-    placeFluidCircle(fluidField, pitCenter.x - (pitRadius + 1), pitCenter.z, 1, 1);
+    for (let dz = -pitRadius; dz <= pitRadius; dz++) {
+      for (let dx = -pitRadius; dx <= pitRadius; dx++) {
+        const stepsDown = pitRadius - Math.max(Math.abs(dx), Math.abs(dz)) + 1;
+        placeFluidCircle(fluidField, pitCenter.x + dx + 0.5, pitCenter.z + dz + 0.5, 0.1, 1, stepsDown - 0.75);
+      }
+    }
+
+    // Dim the renderer's ambient light and hang a point light over the pit
+    // so the surface's lighting falloff is visible.
+    renderer.scene.traverse((o) => {
+      if (o.isAmbientLight) o.intensity = 0.15;
+    });
+    const light = new THREE.PointLight(0xfff0d0, 12, TILE_SIZE * 7, 1);
+    light.position.set((pitCenter.x + 0.5) * TILE_SIZE, TILE_SIZE * 0.5, (pitCenter.z + 0.5) * TILE_SIZE);
+    renderer.scene.add(light);
   }
 
   // placeFluidCircle happens outside the turn cycle (the fluid surface's own
@@ -172,6 +222,7 @@ async function init() {
     showLoadingScreen: false,
   });
   const resolver = packedAtlasResolver(packed);
+  packedAtlas = packed;
 
   renderer = createDungeonRenderer(viewportEl, game, {
     tileSize: TILE_SIZE,
@@ -284,6 +335,9 @@ window.addEventListener("keydown", (event) => {
   } else if (event.key === "2") {
     placeFluidCircle(fluidField, game.player.x, game.player.z, 2, 2, POUR_AMOUNT);
     addLog("Poured lava", "turn");
+  } else if (event.key === "3") {
+    placeFluidCircle(fluidField, game.player.x, game.player.z, 2, SAND, POUR_AMOUNT);
+    addLog("Poured sand", "turn");
   } else {
     return;
   }

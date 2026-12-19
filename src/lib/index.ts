@@ -90,7 +90,7 @@ export { linear, easeInQuad, easeOutQuad, easeInOutQuad, easeInCubic, easeOutCub
 export type { EasingFn, EasingName } from './animations/easing'
 
 // Fluid simulation
-export { createFluidField, fluidFieldFromDungeon, stepFluid, fluidCellAt, fluidDepthAt, placeFluidCircle, MAX_MASS, FLUID_VISIBLE_THRESHOLD, DEFAULT_STEP_HEIGHT } from './fluid/fluid'
-export type { FluidField, FluidDef, CreateFluidFieldOptions } from './fluid/fluid'
+export { createFluidField, fluidFieldFromDungeon, stepFluid, fluidCellAt, fluidDepthAt, placeFluidCircle, MAX_MASS, FLUID_VISIBLE_THRESHOLD, DEFAULT_STEP_HEIGHT, MAX_FLUID_BANDS } from './fluid/fluid'
+export type { FluidField, FluidDef, FluidBand, CreateFluidFieldOptions } from './fluid/fluid'
 export { createFluidMask, updateFluidMask, createFluidSurface } from './rendering/fluidMask'
 export type { FluidMask, FluidSurfaceOptions, FluidSurfaceHandle } from './rendering/fluidMask'

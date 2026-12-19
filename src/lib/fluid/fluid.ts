@@ -36,7 +36,9 @@
 // don't merge, which needs no special-casing. `FluidDef.density` is still
 // exposed for consumer-side use (sound/visual cues, future extensions).
 //
-// One addition beyond the source: evaporation (see `evaporate` below).
+// One addition beyond the source: evaporation (see `evaporate` below), on by
+// default and switchable per field (`FluidField.evaporate`). Fluid types can
+// also be marked static (`FluidField.staticType`) so they never flow.
 // Fluid spread thin across open flat ground, or the trailing residue of a
 // shrinking puddle, never accumulates enough mass to matter and would
 // otherwise sit there forever — real pools are naturally exempt since their
@@ -87,7 +89,39 @@ export interface FluidField {
    * don't allocate a fresh `Float32Array` on every one of up to 300 ticks/sec.
    */
   scratch: Float32Array;
+  /**
+   * Whether thin fluid (under 0.15 mass) slowly evaporates in `stepFluid`.
+   * Public and safe to read, copy onto a rebuilt field, or toggle live.
+   * Set from `CreateFluidFieldOptions.evaporate` (default `true`).
+   */
+  evaporate: boolean;
+  /**
+   * Per fluid type id (index 0-15): 1 = static. A static type's cells never
+   * give mass in the fast or damped pass, so it stays exactly where it was
+   * placed (e.g. sand, mud). Other types still can't flow into its cells,
+   * because types never mix. Public and safe to read, copy onto a rebuilt
+   * field, or edit live. Set from `CreateFluidFieldOptions.staticTypes`.
+   */
+  staticType: Uint8Array;
 }
+
+/**
+ * One depth band of a fluid type's surface texture: an atlas frame shown
+ * wherever that cell's water depth is at least `minDepth`. See
+ * `FluidDef.bands`.
+ */
+export interface FluidBand {
+  /** `PackedAtlas` sprite name (rotation 0 only; rotated sprites are sampled unrotated). */
+  tile: string;
+  /**
+   * Minimum water depth at which this band starts, in floor steps (the same
+   * mass units as `FluidField.mass`). The first band always starts at 0.
+   */
+  minDepth: number;
+}
+
+/** Most depth bands a fluid type can use on the surface (extra bands are dropped with a warning). */
+export const MAX_FLUID_BANDS = 4;
 
 export interface FluidDef {
   /** Display name, e.g. for a HUD/tooltip. */
@@ -103,6 +137,16 @@ export interface FluidDef {
   glowColor?: [number, number, number];
   /** Additive glow strength. Default 0. */
   glowIntensity?: number;
+  /**
+   * Depth-banded surface textures (see `createFluidSurface`). Up to
+   * `MAX_FLUID_BANDS`; sorted by `minDepth`, the first forced to 0, repeated
+   * `minDepth`s dropped. Each cell of the surface shows exactly one band,
+   * the last whose `minDepth` <= that cell's depth (hard switch at cell
+   * edges, no blending), tinted by `color`. When set, the fixed
+   * `refractionIndex` ripple is skipped for this type. Omit for the plain
+   * colour + ripple look.
+   */
+  bands?: FluidBand[];
 }
 
 // ─── Tuning constants ───────────────────────────────────────────────────
@@ -195,11 +239,19 @@ function fastPassTarget(totalMass: number, drop: number): number {
 export interface CreateFluidFieldOptions {
   isSolid?: Uint8Array;
   floorElevation?: Float32Array;
+  /** Whether thin fluid evaporates (see `FluidField.evaporate`). Default `true`. */
+  evaporate?: boolean;
+  /** Fluid type ids (1-15) that never flow (see `FluidField.staticType`). Others are ignored. */
+  staticTypes?: number[];
 }
 
 export function createFluidField(width: number, height: number, opts: CreateFluidFieldOptions = {}): FluidField {
   const size = width * height;
   const isSolid = opts.isSolid ?? new Uint8Array(size);
+  const staticType = new Uint8Array(16);
+  for (const id of opts.staticTypes ?? []) {
+    if (Number.isInteger(id) && id >= 1 && id <= 15) staticType[id] = 1;
+  }
   return {
     width,
     height,
@@ -212,6 +264,8 @@ export function createFluidField(width: number, height: number, opts: CreateFlui
     fastAccumulator: 0,
     openCells: computeOpenCells(isSolid),
     scratch: new Float32Array(size),
+    evaporate: opts.evaporate ?? true,
+    staticType,
   };
 }
 
@@ -237,8 +291,14 @@ function computeOpenCells(isSolid: Uint8Array): Int32Array {
  * decoupled from any renderer's `tileSize`/`offsetFactor`, so the tuned CA
  * constants above stay valid regardless of world-space scale. Convert to
  * world Y only at render time — see `rendering/fluidMask.ts`.
+ *
+ * `opts.evaporate` and `opts.staticTypes` are passed through to
+ * `createFluidField`.
  */
-export function fluidFieldFromDungeon(outputs: DungeonOutputs): FluidField {
+export function fluidFieldFromDungeon(
+  outputs: DungeonOutputs,
+  opts: Pick<CreateFluidFieldOptions, "evaporate" | "staticTypes"> = {},
+): FluidField {
   const { width, height } = outputs;
   const size = width * height;
 
@@ -261,7 +321,7 @@ export function fluidFieldFromDungeon(outputs: DungeonOutputs): FluidField {
     floorElevation[i] = elevation;
   }
 
-  return createFluidField(width, height, { isSolid, floorElevation });
+  return createFluidField(width, height, { ...opts, isSolid, floorElevation });
 }
 
 // ─── Neighbor helpers ────────────────────────────────────────────────────
@@ -273,7 +333,7 @@ const NEIGHBOR_DZ = [-1, 1, 0, 0];
 // ─── Fast pass (steep drop) ──────────────────────────────────────────────
 
 function stepFast(f: FluidField): boolean {
-  const { width, height, cellType, mass, floorElevation, isSolid, openCells, scratch } = f;
+  const { width, height, cellType, mass, floorElevation, isSolid, openCells, scratch, staticType } = f;
   scratch.set(mass);
   let changed = false;
 
@@ -284,6 +344,10 @@ function stepFast(f: FluidField): boolean {
     const x = i % width;
     const z = (i - x) / width;
     const myType = cellType[i]!;
+    // Static types (sand, mud) never give mass. They also never take any:
+    // a flowing type only enters a cell that is dry or already its own type,
+    // so an occupied static cell blocks it like any foreign fluid would.
+    if (staticType[myType]) continue;
     let remaining = startMass;
 
     for (let n = 0; n < 4; n++) {
@@ -324,7 +388,7 @@ function stepFast(f: FluidField): boolean {
 // ─── Damped pass (leveling) ──────────────────────────────────────────────
 
 function stepLevel(f: FluidField): boolean {
-  const { width, height, cellType, mass, floorElevation, isSolid, openCells, scratch } = f;
+  const { width, height, cellType, mass, floorElevation, isSolid, openCells, scratch, staticType } = f;
   scratch.set(mass);
   let changed = false;
 
@@ -335,6 +399,10 @@ function stepLevel(f: FluidField): boolean {
     const x = i % width;
     const z = (i - x) / width;
     const myType = cellType[i]!;
+    // Static types (sand, mud) never give mass. They also never take any:
+    // a flowing type only enters a cell that is dry or already its own type,
+    // so an occupied static cell blocks it like any foreign fluid would.
+    if (staticType[myType]) continue;
     let remaining = startMass;
 
     for (let n = 0; n < 4; n++) {
@@ -433,7 +501,7 @@ export function stepFluid(field: FluidField, dt: number): void {
     changed = stepLevel(field) || changed;
     field.accumulator -= LEVEL_TICK_DT;
   }
-  changed = evaporate(field, dt) || changed;
+  if (field.evaporate) changed = evaporate(field, dt) || changed;
 
   if (changed) field.version++;
 }
