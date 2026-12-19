@@ -11014,7 +11014,7 @@ void main() {
 	*/
 	function exportDungeonMap(dungeon, options) {
 		return {
-			version: "1.0.27",
+			version: "1.0.28",
 			exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...options.meta !== void 0 ? { meta: options.meta } : {},
 			generatorOptions: options.generatorOptions,
@@ -12006,7 +12006,7 @@ void main() {
 	var MAX_VOXEL_FRAMES = 8;
 	/**
 	* Sorts bands by `fromLevel` (whole numbers, at least 1), forces the first to
-	* 1, drops bands with no frames and repeated `fromLevel`s, and caps bands at
+	* 1, keeps a valid foreground `color`, drops bands with no frames and repeated `fromLevel`s, and caps bands at
 	* `MAX_VOXEL_BANDS` and frames at `MAX_VOXEL_FRAMES` (`onTooMany` is called
 	* once when anything is cut).
 	*/
@@ -12016,9 +12016,16 @@ void main() {
 		const sorted = bands.filter((b) => b && Array.isArray(b.frames) && b.frames.some((f) => typeof f === "string" && f)).map((b) => {
 			const frames = b.frames.filter((f) => typeof f === "string" && f);
 			if (frames.length > 8) cut = true;
+			const from = Number.isFinite(b.fromLevel) ? Math.max(1, Math.round(b.fromLevel)) : 1;
+			const color = Array.isArray(b.color) && b.color.length === 3 && b.color.every((v) => Number.isFinite(v)) ? b.color : void 0;
 			return {
-				fromLevel: Number.isFinite(b.fromLevel) ? Math.max(1, Math.round(b.fromLevel)) : 1,
-				frames: frames.slice(0, 8)
+				fromLevel: from,
+				frames: frames.slice(0, 8),
+				...color ? { color: [
+					color[0],
+					color[1],
+					color[2]
+				] } : {}
 			};
 		}).sort((a, b) => a.fromLevel - b.fromLevel);
 		if (sorted.length > 0) sorted[0].fromLevel = 1;
@@ -12036,12 +12043,16 @@ void main() {
 	}
 	var VOXEL_VERT = `
 attribute vec3 aColor;
+// Top: the shade's alpha (-1 = no shade); sides: 1.
 attribute float aShade;
+// Top: the band's foreground colour.
+attribute vec3 aFg;
 // -1 hidden, 0 textured top, 1 flat colour (sides, and tops without a texture).
 attribute float aKind;
 
 varying vec2 vUv;
 varying vec3 vColor;
+varying vec3 vFg;
 varying float vShade;
 varying float vKind;
 varying float vFogDist;
@@ -12049,6 +12060,7 @@ varying vec3 vViewPos;
 
 void main() {
   vUv = uv;
+  vFg = aFg;
   vColor = aColor;
   vShade = aShade;
   vKind = aKind;
@@ -12073,6 +12085,7 @@ uniform float uVoxelShade;
 
 varying vec2 vUv;
 varying vec3 vColor;
+varying vec3 vFg;
 varying float vShade;
 varying float vKind;
 varying float vFogDist;
@@ -12080,12 +12093,18 @@ varying vec3 vViewPos;
 
 void main() {
   if (vKind < -0.5) discard;
+  // Shade/background (or flat, or side) colour and its alpha.
   vec3 color = vColor;
+  float alpha = vShade;
   if (vKind < 0.5 && uHasAtlas > 0.5) {
     vec4 texel = texture2D(uAtlas, vUv);
-    if (texel.a < 0.5) discard;
-    color = mix(texel.rgb, vColor, vShade);
+    if (texel.a >= 0.5) {
+      // Glyph pixel: the texel tinted by the band's foreground colour, opaque.
+      color = texel.rgb * vFg;
+      alpha = 1.0;
+    }
   }
+  if (alpha <= 0.0) discard;
   color *= uSurfaceLight * uVoxelShade;
   {
     vec3 lightAccum = ambientLightColor;
@@ -12100,7 +12119,7 @@ void main() {
     color *= lightAccum;
   }
   float fogFactor = smoothstep(uFogNear, uFogFar, vFogDist);
-  gl_FragColor = vec4(mix(color, uFogColor, fogFactor), 1.0);
+  gl_FragColor = vec4(mix(color, uFogColor, fogFactor), alpha);
 }
 `;
 	/** Grid offsets N, S, W, E (matching fluid.ts's neighbour order). */
@@ -12189,52 +12208,70 @@ void main() {
 			return result;
 		}
 		const looks = /* @__PURE__ */ new Map();
+		const GREY = [
+			.5,
+			.5,
+			.5
+		];
 		const FLAT_GREY = {
-			shade: [
-				.5,
-				.5,
-				.5
-			],
-			shadeOpacity: 0,
+			shade: null,
+			base: GREY,
+			shadeOpacity: 1,
 			frameMs: 0,
 			bands: []
 		};
 		function resolveLook(id, look) {
-			const shade = [
+			const shade = look.shadeColor ? [
 				look.shadeColor[0],
 				look.shadeColor[1],
 				look.shadeColor[2]
-			];
-			const shadeOpacity = Math.max(0, Math.min(1, look.shadeOpacity ?? 0));
+			] : null;
+			const shadeOpacity = Math.max(0, Math.min(1, look.shadeOpacity ?? 1));
 			const frameMs = Math.max(0, look.frameMs ?? 400);
 			const bands = normaliseVoxelBands(look.bands, () => console.warn(`createVoxelFluidSurface: fluid type ${id} has more than 8 bands or 8 frames in a band; the rest are ignored.`));
 			if (bands.length > 0 && !packed) warnOnce("noatlas", "createVoxelFluidSurface: band frames need options.packedAtlas; drawing flat colour.");
 			if (bands.length > 0 && packed) ensureAtlasTexture();
+			const resolved = bands.map((band) => {
+				const rects = band.frames.map((name) => {
+					const sprite = packed?.getByName(name);
+					if (!sprite) {
+						if (packed) warnOnce(`tile:${name}`, `createVoxelFluidSurface: atlas has no frame "${name}"; it draws flat colour.`);
+						return null;
+					}
+					return spriteToUvRect(sprite);
+				});
+				const fg = band.color ? [
+					band.color[0],
+					band.color[1],
+					band.color[2]
+				] : [
+					1,
+					1,
+					1
+				];
+				let side = shade ?? fg;
+				if (!shade && packed) {
+					const sprite = packed.getByName(band.frames[0]);
+					const avg = sprite ? frameAverage(band.frames[0], sprite) : null;
+					if (avg) side = [
+						avg[0] * fg[0],
+						avg[1] * fg[1],
+						avg[2] * fg[2]
+					];
+				}
+				return {
+					fromLevel: band.fromLevel,
+					rects,
+					fg,
+					side
+				};
+			});
 			return {
 				shade,
+				base: shade ?? GREY,
 				shadeOpacity,
 				frameMs,
-				bands: bands.map((band) => {
-					const rects = band.frames.map((name) => {
-						const sprite = packed?.getByName(name);
-						if (!sprite) {
-							if (packed) warnOnce(`tile:${name}`, `createVoxelFluidSurface: atlas has no frame "${name}"; it draws flat colour.`);
-							return null;
-						}
-						return spriteToUvRect(sprite);
-					});
-					let side = shade;
-					if (shadeOpacity <= 0 && packed) {
-						const sprite = packed.getByName(band.frames[0]);
-						const avg = sprite ? frameAverage(band.frames[0], sprite) : null;
-						if (avg) side = avg;
-					}
-					return {
-						fromLevel: band.fromLevel,
-						rects,
-						side
-					};
-				})
+				bands: resolved
 			};
 		}
 		for (const [idStr, look] of Object.entries(options.looks)) {
@@ -12249,6 +12286,7 @@ void main() {
 		const uvs = new Float32Array(quadCount * 4 * 2);
 		const colors = new Float32Array(quadCount * 4 * 3);
 		const shades = new Float32Array(quadCount * 4);
+		const fgs = new Float32Array(quadCount * 4 * 3).fill(1);
 		const kinds = new Float32Array(quadCount * 4).fill(-1);
 		const indices = new Uint32Array(quadCount * 6);
 		for (let q = 0; q < quadCount; q++) {
@@ -12304,11 +12342,13 @@ void main() {
 		const uvAttr = new three.BufferAttribute(uvs, 2);
 		const colorAttr = new three.BufferAttribute(colors, 3);
 		const shadeAttr = new three.BufferAttribute(shades, 1);
+		const fgAttr = new three.BufferAttribute(fgs, 3);
 		const kindAttr = new three.BufferAttribute(kinds, 1);
 		geometry.setAttribute("position", posAttr);
 		geometry.setAttribute("uv", uvAttr);
 		geometry.setAttribute("aColor", colorAttr);
 		geometry.setAttribute("aShade", shadeAttr);
+		geometry.setAttribute("aFg", fgAttr);
 		geometry.setAttribute("aKind", kindAttr);
 		geometry.setIndex(new three.BufferAttribute(indices, 1));
 		geometry.boundingSphere = new three.Sphere(new three.Vector3(width * tileSize / 2, 0, height * tileSize / 2), Math.hypot(width * tileSize, height * tileSize, worldUnitsPerStep * 64));
@@ -12330,6 +12370,8 @@ void main() {
 				...three.UniformsUtils.clone(three.UniformsLib.lights),
 				...ownUniforms
 			},
+			transparent: true,
+			depthWrite: true,
 			side: three.DoubleSide
 		});
 		const mesh = new three.Mesh(geometry, material);
@@ -12344,8 +12386,9 @@ void main() {
 			const rect = band && atlasTex ? band.rects[frame] : null;
 			const base = c * 5 * 8;
 			const v0 = c * 5 * 4;
+			const look = cellLook[c];
 			kinds.fill(rect ? 0 : 1, v0, v0 + 4);
-			shades.fill(rect ? cellLook[c].shadeOpacity : 1, v0, v0 + 4);
+			shades.fill(rect ? look.shade ? look.shadeOpacity : -1 : look.shade ? look.shadeOpacity : 1, v0, v0 + 4);
 			if (!rect) {
 				uvs.fill(0, base, base + 8);
 				return;
@@ -12400,12 +12443,19 @@ void main() {
 				const top = topY(i, level);
 				const floor = field.floorElevation[i] * worldUnitsPerStep;
 				for (let v = 0; v < 4; v++) positions[(quad0 * 4 + v) * 3 + 1] = top;
-				for (let v = 0; v < 4; v++) colors.set(look.shade, (quad0 * 4 + v) * 3);
+				for (let v = 0; v < 4; v++) {
+					colors.set(look.base, (quad0 * 4 + v) * 3);
+					fgs.set(band ? band.fg : [
+						1,
+						1,
+						1
+					], (quad0 * 4 + v) * 3);
+				}
 				const frame = band ? frameAt(c, now) : 0;
 				cellFrame[c] = band ? frame : -1;
 				writeTopUv(c, frame);
 				if (band && band.rects.length > 1 && look.frameMs > 0) animated.push(c);
-				const sideBase = band && look.shadeOpacity <= 0 ? band.side : look.shade;
+				const sideBase = band ? band.side : look.base;
 				const sr = sideBase[0] * sideShade;
 				const sg = sideBase[1] * sideShade;
 				const sb = sideBase[2] * sideShade;
@@ -12480,6 +12530,7 @@ void main() {
 			uvAttr.needsUpdate = true;
 			colorAttr.needsUpdate = true;
 			shadeAttr.needsUpdate = true;
+			fgAttr.needsUpdate = true;
 			kindAttr.needsUpdate = true;
 		}
 		mesh.onBeforeRender = () => {

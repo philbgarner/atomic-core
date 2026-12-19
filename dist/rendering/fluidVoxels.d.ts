@@ -14,6 +14,8 @@ export interface VoxelFluidBand {
      * cell uses the last band whose `fromLevel` is at or below its level.
      */
     fromLevel: number;
+    /** Foreground colour, 0-1 RGB, multiplied with the frames' texels (tints a glyph). Default white. */
+    color?: [number, number, number];
     /**
      * `PackedAtlas` sprite names, cycled every `VoxelFluidLook.frameMs` (rotation
      * 0 only; rotated sprites are sampled unrotated). One frame = a still top.
@@ -23,11 +25,15 @@ export interface VoxelFluidBand {
 }
 /** How one fluid type looks on the voxel surface. */
 export interface VoxelFluidLook {
-    /** Level ranges with their top frames. None = flat `shadeColor` blocks. */
+    /** Level ranges with their top frames. None = flat `shadeColor` blocks (flat grey without a shade). */
     bands?: VoxelFluidBand[];
-    /** Shade colour, 0-1 RGB: mixed over the texture, and the flat colour without bands. */
-    shadeColor: [number, number, number];
-    /** How strongly `shadeColor` is mixed over the texture, 0-1. Default 0. */
+    /**
+     * Shade (background) colour, 0-1 RGB, drawn beneath the glyph where its
+     * texels are transparent, and the flat colour without bands. Absent or null =
+     * no background: transparent texels are cut out.
+     */
+    shadeColor?: [number, number, number] | null;
+    /** The shade's opacity, 0-1. Default 1. */
     shadeOpacity?: number;
     /** Milliseconds per flow frame. 0 = still (first frame only). Default 400. */
     frameMs?: number;
@@ -73,7 +79,7 @@ export interface VoxelFluidSurfaceHandle {
 }
 /**
  * Sorts bands by `fromLevel` (whole numbers, at least 1), forces the first to
- * 1, drops bands with no frames and repeated `fromLevel`s, and caps bands at
+ * 1, keeps a valid foreground `color`, drops bands with no frames and repeated `fromLevel`s, and caps bands at
  * `MAX_VOXEL_BANDS` and frames at `MAX_VOXEL_FRAMES` (`onTooMany` is called
  * once when anything is cut).
  */
