@@ -1,5 +1,6 @@
-import { FluidDef, FluidField } from '../fluid/fluid';
+import { FluidBand, FluidDef, FluidField } from '../fluid/fluid';
 import { DungeonRenderer } from './dungeonRenderer';
+import { PackedAtlas } from './textureLoader';
 import * as THREE from "three";
 export interface FluidMask {
     field: FluidField;
@@ -17,6 +18,15 @@ export interface FluidMask {
 export declare function createFluidMask(field: FluidField): FluidMask;
 /** Re-syncs the mask's textures from `mask.field`. No-op if the field hasn't changed. */
 export declare function updateFluidMask(mask: FluidMask): void;
+/**
+ * Sorts, cleans and converts a fluid type's bands for upload: sorted by
+ * `minDepth`, first forced to 0, repeated `minDepth`s dropped, cut to
+ * `MAX_FLUID_BANDS` (warning via `onTooMany`), `minDepth` converted from
+ * floor steps to world units.
+ *
+ * @internal Exposed for tests only; not part of the public API.
+ */
+export declare function normaliseFluidBands(bands: readonly FluidBand[], worldUnitsPerStep: number, onTooMany?: (count: number) => void): FluidBand[];
 export interface FluidSurfaceOptions {
     tileSize: number;
     /**
@@ -42,6 +52,21 @@ export interface FluidSurfaceOptions {
     fogColor?: THREE.ColorRepresentation;
     fogNear?: number;
     fogFar?: number;
+    /**
+     * The atlas the renderer was built with. Needed for `FluidDef.bands`
+     * textures; band frames are looked up by sprite name. Without it, banded
+     * types draw their plain colour (with one warning).
+     */
+    packedAtlas?: PackedAtlas;
+    /**
+     * Fixed brightness multiplier, like the shaded floor's surface light.
+     * The surface is lit as `colour x surfaceLight x (ambient + point lights)`,
+     * then fogged. Default 0.85 (the renderer's floor default).
+     *
+     * The surface always uses this shaded lighting; it has no special path for
+     * `lightingMode: 'paletteBands'`.
+     */
+    surfaceLight?: number;
 }
 export interface FluidSurfaceHandle {
     mesh: THREE.Mesh;
@@ -55,7 +80,19 @@ export interface FluidSurfaceHandle {
      * matching the palette's own range limit.
      */
     setFluidProperty(typeId: number, patch: Partial<Pick<FluidDef, "refractionIndex" | "opacity" | "glowColor" | "glowIntensity">>): void;
-    /** Removes the mesh from the scene and disposes its geometry/material. */
+    /**
+     * Replaces a fluid type's depth bands live (see `FluidDef.bands`); `null`
+     * or an empty list returns it to the plain colour + ripple look. Needs
+     * `FluidSurfaceOptions.packedAtlas`. Ids outside [1, 15] are ignored.
+     */
+    setFluidBands(typeId: number, bands: FluidBand[] | null): void;
+    /** Sets a fluid type's colour (0-1 RGB) live. Ids outside [1, 15] are ignored. */
+    setFluidColor(typeId: number, rgb: [number, number, number]): void;
+    /** Sets the surface's fog, normally the same values given to the renderer. */
+    setFog(color: THREE.ColorRepresentation, near: number, far: number): void;
+    /** Sets the fixed surface light multiplier (see `FluidSurfaceOptions.surfaceLight`). */
+    setSurfaceLight(value: number): void;
+    /** Removes the mesh from the scene and disposes its geometry/material (and its atlas texture, if any). */
     remove(): void;
 }
 /**

@@ -11012,7 +11012,7 @@ void main() {
 	*/
 	function exportDungeonMap(dungeon, options) {
 		return {
-			version: "1.0.25",
+			version: "1.0.26",
 			exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...options.meta !== void 0 ? { meta: options.meta } : {},
 			generatorOptions: options.generatorOptions,
@@ -11057,6 +11057,8 @@ void main() {
 	}
 	//#endregion
 	//#region src/lib/fluid/fluid.ts
+	/** Most depth bands a fluid type can use on the surface (extra bands are dropped with a warning). */
+	var MAX_FLUID_BANDS = 4;
 	/** One full cell's worth of fluid. Everything else scales off this. */
 	var MAX_MASS = 1;
 	/** Below this, a cell counts as dry and its type resets to 0. */
@@ -11134,6 +11136,8 @@ void main() {
 	function createFluidField(width, height, opts = {}) {
 		const size = width * height;
 		const isSolid = opts.isSolid ?? new Uint8Array(size);
+		const staticType = new Uint8Array(16);
+		for (const id of opts.staticTypes ?? []) if (Number.isInteger(id) && id >= 1 && id <= 15) staticType[id] = 1;
 		return {
 			width,
 			height,
@@ -11145,7 +11149,9 @@ void main() {
 			accumulator: 0,
 			fastAccumulator: 0,
 			openCells: computeOpenCells(isSolid),
-			scratch: new Float32Array(size)
+			scratch: new Float32Array(size),
+			evaporate: opts.evaporate ?? true,
+			staticType
 		};
 	}
 	/** Row-major indices of every non-solid cell — see `FluidField.openCells`. */
@@ -11169,8 +11175,11 @@ void main() {
 	* decoupled from any renderer's `tileSize`/`offsetFactor`, so the tuned CA
 	* constants above stay valid regardless of world-space scale. Convert to
 	* world Y only at render time — see `rendering/fluidMask.ts`.
+	*
+	* `opts.evaporate` and `opts.staticTypes` are passed through to
+	* `createFluidField`.
 	*/
-	function fluidFieldFromDungeon(outputs) {
+	function fluidFieldFromDungeon(outputs, opts = {}) {
 		const { width, height } = outputs;
 		const size = width * height;
 		const solidData = outputs.textures.solid.image.data;
@@ -11190,6 +11199,7 @@ void main() {
 			floorElevation[i] = elevation;
 		}
 		return createFluidField(width, height, {
+			...opts,
 			isSolid,
 			floorElevation
 		});
@@ -11208,7 +11218,7 @@ void main() {
 		0
 	];
 	function stepFast(f) {
-		const { width, height, cellType, mass, floorElevation, isSolid, openCells, scratch } = f;
+		const { width, height, cellType, mass, floorElevation, isSolid, openCells, scratch, staticType } = f;
 		scratch.set(mass);
 		let changed = false;
 		for (let k = 0; k < openCells.length; k++) {
@@ -11218,6 +11228,7 @@ void main() {
 			const x = i % width;
 			const z = (i - x) / width;
 			const myType = cellType[i];
+			if (staticType[myType]) continue;
 			let remaining = startMass;
 			for (let n = 0; n < 4; n++) {
 				if (remaining <= MIN_MASS) break;
@@ -11245,7 +11256,7 @@ void main() {
 		return changed;
 	}
 	function stepLevel(f) {
-		const { width, height, cellType, mass, floorElevation, isSolid, openCells, scratch } = f;
+		const { width, height, cellType, mass, floorElevation, isSolid, openCells, scratch, staticType } = f;
 		scratch.set(mass);
 		let changed = false;
 		for (let k = 0; k < openCells.length; k++) {
@@ -11255,6 +11266,7 @@ void main() {
 			const x = i % width;
 			const z = (i - x) / width;
 			const myType = cellType[i];
+			if (staticType[myType]) continue;
 			let remaining = startMass;
 			for (let n = 0; n < 4; n++) {
 				if (remaining <= MIN_MASS) break;
@@ -11332,7 +11344,7 @@ void main() {
 			changed = stepLevel(field) || changed;
 			field.accumulator -= LEVEL_TICK_DT;
 		}
-		changed = evaporate(field, dt) || changed;
+		if (field.evaporate) changed = evaporate(field, dt) || changed;
 		if (changed) field.version++;
 	}
 	function fluidCellAt(f, x, z) {
@@ -11421,27 +11433,45 @@ void main() {
 	var SURFACE_VERT = `
 attribute float aDepth;
 attribute float aType;
+// 0 = top quad, 1 = north/south wall (runs along X), 2 = west/east wall (runs along Z).
+attribute float aWall;
 
 varying float vDepth;
 varying float vType;
+varying float vWall;
 varying float vFogDist;
 varying vec3 vWorldPos;
+varying vec3 vViewPos;
 
 void main() {
   vDepth = aDepth;
   vType = aType;
+  vWall = aWall;
   vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;
   vec4 eyePos = modelViewMatrix * vec4(position, 1.0);
+  vViewPos = eyePos.xyz;
   vFogDist = length(eyePos.xyz);
   gl_Position = projectionMatrix * eyePos;
 }
 `;
 	var SURFACE_FRAG = `
+#include <common>
+#include <lights_pars_begin>
+
 uniform vec3 uPalette[${MAX_PALETTE_SIZE}];
-uniform float uOpacityPalette[${MAX_PALETTE_SIZE}];
-uniform float uRefraction[${MAX_PALETTE_SIZE}];
 uniform vec3 uGlowColor[${MAX_PALETTE_SIZE}];
-uniform float uGlowIntensity[${MAX_PALETTE_SIZE}];
+// Per type: x = opacity, y = refraction (ripple strength), z = glow
+// intensity, w = band count (0 = plain colour + ripple).
+uniform vec4 uTypeParams[${MAX_PALETTE_SIZE}];
+// Per type, bands 0..3 at [type * 4 + band]: atlas UV rect (x, y, w, h) in GL
+// convention. w = 0 means "no frame": that band draws the plain colour.
+uniform vec4 uBandRect[${MAX_PALETTE_SIZE * 4}];
+// Per type: world-unit minimum depth of bands 0..3 (band 0 is always 0).
+uniform vec4 uBandMin[${MAX_PALETTE_SIZE}];
+uniform sampler2D uAtlas;
+uniform vec2 uAtlasTexel;
+uniform float uTileSize;
+uniform float uSurfaceLight;
 uniform vec3 uFogColor;
 uniform float uFogNear;
 uniform float uFogFar;
@@ -11453,28 +11483,103 @@ uniform float uOpacityDepth;
 
 varying float vDepth;
 varying float vType;
+varying float vWall;
 varying float vFogDist;
 varying vec3 vWorldPos;
+varying vec3 vViewPos;
 
 void main() {
   if (vDepth < uMinVisibleDepth) discard;
   int type = int(vType + 0.5);
+  vec4 params = uTypeParams[type];
   vec3 color = uPalette[type];
+  float alpha = clamp(vDepth / uOpacityDepth, 0.0, 1.0) * params.x;
 
-  // Cheap stand-in for "looking through wavy water": no scene capture/
-  // render-to-texture pass exists in this renderer, so this fakes the look
-  // with a fixed spatial brightness ripple (position-driven, not animated)
-  // rather than truly distorting whatever's behind the surface.
-  float ripple = sin(vWorldPos.x * 2.1 + vWorldPos.z * 1.7)
-               + sin(vWorldPos.x * 0.9 - vWorldPos.z * 2.3);
-  color *= 1.0 + ripple * 0.075 * uRefraction[type];
-  color += uGlowColor[type] * uGlowIntensity[type];
+  int n = int(params.w + 0.5);
+  if (n > 0) {
+    // vDepth is the same on every vertex of a cell's quads, so this picks one
+    // band per cell: a hard switch on cell edges, never inside a cell.
+    vec4 mins = uBandMin[type];
+    int b = 0;
+    if (n > 1 && vDepth >= mins.y) b = 1;
+    if (n > 2 && vDepth >= mins.z) b = 2;
+    if (n > 3 && vDepth >= mins.w) b = 3;
+    vec4 rect = uBandRect[type * 4 + b];
+    if (rect.z > 0.0) {
+      // World-space tiling, one frame per cell, aligned to the cell grid.
+      vec2 wuv = vWall < 0.5 ? vWorldPos.xz : (vWall < 1.5 ? vWorldPos.xy : vWorldPos.zy);
+      vec2 f = fract(wuv / uTileSize);
+      // Half-texel inset so neighbouring atlas frames never bleed in.
+      vec2 auv = clamp(
+        rect.xy + f * rect.zw,
+        rect.xy + uAtlasTexel * 0.5,
+        rect.xy + rect.zw - uAtlasTexel * 0.5
+      );
+      vec4 texel = texture2D(uAtlas, auv);
+      color *= texel.rgb;
+      alpha *= texel.a;
+    }
+  } else {
+    // Cheap stand-in for "looking through wavy water": no scene capture/
+    // render-to-texture pass exists in this renderer, so this fakes the look
+    // with a fixed spatial brightness ripple (position-driven, not animated)
+    // rather than truly distorting whatever's behind the surface. Only for
+    // types without bands.
+    float ripple = sin(vWorldPos.x * 2.1 + vWorldPos.z * 1.7)
+                 + sin(vWorldPos.x * 0.9 - vWorldPos.z * 2.3);
+    color *= 1.0 + ripple * 0.075 * params.y;
+  }
+  color += uGlowColor[type] * params.z;
+
+  // Shaded lighting, same as a shaded floor: fixed surface light, then
+  // ambient + point lights (requires lights: true; copied from
+  // basicLighting.ts step 6).
+  color *= uSurfaceLight;
+  {
+    vec3 lightAccum = ambientLightColor;
+    #if NUM_POINT_LIGHTS > 0
+      for (int i = 0; i < NUM_POINT_LIGHTS; i++) {
+        vec3  lVec  = pointLights[i].position - vViewPos;
+        float atten = getDistanceAttenuation(
+          length(lVec), pointLights[i].distance, pointLights[i].decay);
+        lightAccum += pointLights[i].color * atten;
+      }
+    #endif
+    color *= lightAccum;
+  }
 
   float fogFactor = smoothstep(uFogNear, uFogFar, vFogDist);
-  float alpha = clamp(vDepth / uOpacityDepth, 0.0, 1.0) * uOpacityPalette[type];
   gl_FragColor = vec4(mix(color, uFogColor, fogFactor), alpha);
 }
 `;
+	/**
+	* Sorts, cleans and converts a fluid type's bands for upload: sorted by
+	* `minDepth`, first forced to 0, repeated `minDepth`s dropped, cut to
+	* `MAX_FLUID_BANDS` (warning via `onTooMany`), `minDepth` converted from
+	* floor steps to world units.
+	*
+	* @internal Exposed for tests only; not part of the public API.
+	*/
+	function normaliseFluidBands(bands, worldUnitsPerStep, onTooMany) {
+		const sorted = bands.filter((b) => b && typeof b.tile === "string").map((b) => ({
+			tile: b.tile,
+			minDepth: Number.isFinite(b.minDepth) ? b.minDepth : 0
+		})).sort((a, b) => a.minDepth - b.minDepth);
+		if (sorted.length > 0) sorted[0].minDepth = 0;
+		const out = [];
+		for (const b of sorted) {
+			if (out.length > 0 && b.minDepth === out[out.length - 1].minDepth) continue;
+			out.push(b);
+		}
+		if (out.length > 4) {
+			onTooMany?.(out.length);
+			out.length = 4;
+		}
+		return out.map((b) => ({
+			tile: b.tile,
+			minDepth: b.minDepth * worldUnitsPerStep
+		}));
+	}
 	/** Grid-relative (dx, dz) offsets for the 4-neighborhood, matching fluid.ts's own order. */
 	var NEIGHBOR_DX = [
 		0,
@@ -11532,6 +11637,7 @@ void main() {
 		const positions = new Float32Array(totalQuads * 4 * 3);
 		const depths = new Float32Array(totalQuads * 4);
 		const types = new Float32Array(totalQuads * 4);
+		const walls = new Float32Array(totalQuads * 4);
 		const indices = new Uint32Array(totalQuads * 6);
 		function writeQuadIndices(q) {
 			const vBase = q * 4;
@@ -11616,6 +11722,7 @@ void main() {
 				positions[pBase + 9] = ex0;
 				positions[pBase + 10] = 0;
 				positions[pBase + 11] = ez0;
+				walls.fill(n < 2 ? 1 : 2, sq * 4, sq * 4 + 4);
 				writeQuadIndices(sq);
 			}
 		}
@@ -11623,21 +11730,68 @@ void main() {
 		geometry.setAttribute("position", new three.BufferAttribute(positions, 3));
 		geometry.setAttribute("aDepth", new three.BufferAttribute(depths, 1));
 		geometry.setAttribute("aType", new three.BufferAttribute(types, 1));
+		geometry.setAttribute("aWall", new three.BufferAttribute(walls, 1));
 		geometry.setIndex(new three.BufferAttribute(indices, 1));
 		const defaultOpacity = options.opacity ?? .85;
 		const palette = new Float32Array(MAX_PALETTE_SIZE * 3);
-		const opacityPalette = new Float32Array(MAX_PALETTE_SIZE).fill(defaultOpacity);
-		const refractionPalette = new Float32Array(MAX_PALETTE_SIZE);
 		const glowColorPalette = new Float32Array(MAX_PALETTE_SIZE * 3);
-		const glowIntensityPalette = new Float32Array(MAX_PALETTE_SIZE);
+		const typeParams = new Float32Array(MAX_PALETTE_SIZE * 4);
+		for (let id = 0; id < MAX_PALETTE_SIZE; id++) typeParams[id * 4] = defaultOpacity;
+		const bandRects = new Float32Array(MAX_PALETTE_SIZE * 4 * 4);
+		const bandMins = new Float32Array(MAX_PALETTE_SIZE * 4);
+		const packed = options.packedAtlas;
+		let atlasTex = null;
+		const atlasTexel = new three.Vector2(1, 1);
+		const warned = /* @__PURE__ */ new Set();
+		const warnOnce = (key, msg) => {
+			if (warned.has(key)) return;
+			warned.add(key);
+			console.warn(msg);
+		};
+		function ensureAtlasTexture() {
+			if (atlasTex || !packed) return atlasTex;
+			const canvas = packed.texture;
+			atlasTex = new three.CanvasTexture(canvas);
+			atlasTex.magFilter = three.NearestFilter;
+			atlasTex.minFilter = three.NearestFilter;
+			atlasTex.generateMipmaps = false;
+			atlasTex.needsUpdate = true;
+			atlasTexel.set(1 / canvas.width, 1 / canvas.height);
+			return atlasTex;
+		}
+		function writeBands(id, bands) {
+			bandRects.fill(0, id * 4 * 4, (id + 1) * 4 * 4);
+			bandMins.fill(0, id * 4, id * 4 + 4);
+			const list = bands ? normaliseFluidBands(bands, worldUnitsPerStep, (count) => console.warn(`createFluidSurface: fluid type ${id} has ${count} bands; only the first 4 are used.`)) : [];
+			typeParams[id * 4 + 3] = list.length;
+			if (list.length === 0) return;
+			if (!packed) warnOnce("noatlas", "createFluidSurface: fluid bands need FluidSurfaceOptions.packedAtlas; drawing plain colour.");
+			else ensureAtlasTexture();
+			list.forEach((band, b) => {
+				bandMins[id * 4 + b] = band.minDepth;
+				if (!packed) return;
+				const sprite = packed.getByName(band.tile);
+				if (!sprite) {
+					warnOnce(`tile:${band.tile}`, `createFluidSurface: atlas has no frame "${band.tile}"; that band draws plain colour.`);
+					return;
+				}
+				const uv = spriteToUvRect(sprite);
+				const r = (id * 4 + b) * 4;
+				bandRects[r] = uv.x;
+				bandRects[r + 1] = uv.y;
+				bandRects[r + 2] = uv.w;
+				bandRects[r + 3] = uv.h;
+			});
+		}
 		for (const [idStr, def] of Object.entries(fluidDefs)) {
 			const id = Number(idStr);
 			if (id <= 0 || id >= MAX_PALETTE_SIZE) continue;
 			palette[id * 3] = def.color[0];
 			palette[id * 3 + 1] = def.color[1];
 			palette[id * 3 + 2] = def.color[2];
-			opacityPalette[id] = def.opacity ?? defaultOpacity;
-			refractionPalette[id] = def.refractionIndex ?? 0;
+			typeParams[id * 4] = def.opacity ?? defaultOpacity;
+			typeParams[id * 4 + 1] = def.refractionIndex ?? 0;
+			typeParams[id * 4 + 2] = def.glowIntensity ?? 0;
 			const glow = def.glowColor ?? [
 				0,
 				0,
@@ -11646,23 +11800,32 @@ void main() {
 			glowColorPalette[id * 3] = glow[0];
 			glowColorPalette[id * 3 + 1] = glow[1];
 			glowColorPalette[id * 3 + 2] = glow[2];
-			glowIntensityPalette[id] = def.glowIntensity ?? 0;
+			writeBands(id, def.bands);
 		}
 		const fogColor = new three.Color(options.fogColor ?? 0);
+		const ownUniforms = {
+			uPalette: { value: palette },
+			uGlowColor: { value: glowColorPalette },
+			uTypeParams: { value: typeParams },
+			uBandRect: { value: bandRects },
+			uBandMin: { value: bandMins },
+			uAtlas: { value: atlasTex },
+			uAtlasTexel: { value: atlasTexel },
+			uTileSize: { value: tileSize },
+			uSurfaceLight: { value: options.surfaceLight ?? .85 },
+			uFogColor: { value: fogColor },
+			uFogNear: { value: options.fogNear ?? tileSize * 6 },
+			uFogFar: { value: options.fogFar ?? tileSize * 16 },
+			uMinVisibleDepth: { value: FLUID_VISIBLE_THRESHOLD * worldUnitsPerStep },
+			uOpacityDepth: { value: worldUnitsPerStep * .3 }
+		};
 		const material = new three.ShaderMaterial({
 			vertexShader: SURFACE_VERT,
 			fragmentShader: SURFACE_FRAG,
+			lights: true,
 			uniforms: {
-				uPalette: { value: palette },
-				uOpacityPalette: { value: opacityPalette },
-				uRefraction: { value: refractionPalette },
-				uGlowColor: { value: glowColorPalette },
-				uGlowIntensity: { value: glowIntensityPalette },
-				uFogColor: { value: fogColor },
-				uFogNear: { value: options.fogNear ?? tileSize * 6 },
-				uFogFar: { value: options.fogFar ?? tileSize * 16 },
-				uMinVisibleDepth: { value: FLUID_VISIBLE_THRESHOLD * worldUnitsPerStep },
-				uOpacityDepth: { value: worldUnitsPerStep * .3 }
+				...three.UniformsUtils.clone(three.UniformsLib.lights),
+				...ownUniforms
 			},
 			transparent: true,
 			depthWrite: false,
@@ -11780,19 +11943,41 @@ void main() {
 			sync,
 			setFluidProperty(typeId, patch) {
 				if (typeId <= 0 || typeId >= MAX_PALETTE_SIZE) return;
-				if (patch.opacity !== void 0) opacityPalette[typeId] = patch.opacity;
-				if (patch.refractionIndex !== void 0) refractionPalette[typeId] = patch.refractionIndex;
-				if (patch.glowIntensity !== void 0) glowIntensityPalette[typeId] = patch.glowIntensity;
+				if (patch.opacity !== void 0) typeParams[typeId * 4] = patch.opacity;
+				if (patch.refractionIndex !== void 0) typeParams[typeId * 4 + 1] = patch.refractionIndex;
+				if (patch.glowIntensity !== void 0) typeParams[typeId * 4 + 2] = patch.glowIntensity;
 				if (patch.glowColor !== void 0) {
 					glowColorPalette[typeId * 3] = patch.glowColor[0];
 					glowColorPalette[typeId * 3 + 1] = patch.glowColor[1];
 					glowColorPalette[typeId * 3 + 2] = patch.glowColor[2];
 				}
 			},
+			setFluidBands(typeId, bands) {
+				if (typeId <= 0 || typeId >= MAX_PALETTE_SIZE) return;
+				writeBands(typeId, bands);
+				ownUniforms.uAtlas.value = atlasTex;
+			},
+			setFluidColor(typeId, rgb) {
+				if (typeId <= 0 || typeId >= MAX_PALETTE_SIZE) return;
+				palette[typeId * 3] = rgb[0];
+				palette[typeId * 3 + 1] = rgb[1];
+				palette[typeId * 3 + 2] = rgb[2];
+			},
+			setFog(color, near, far) {
+				fogColor.set(color);
+				ownUniforms.uFogNear.value = near;
+				ownUniforms.uFogFar.value = far;
+			},
+			setSurfaceLight(value) {
+				ownUniforms.uSurfaceLight.value = value;
+			},
 			remove() {
 				renderer.scene.remove(mesh);
 				geometry.dispose();
 				material.dispose();
+				atlasTex?.dispose();
+				atlasTex = null;
+				ownUniforms.uAtlas.value = null;
 			}
 		};
 	}
@@ -11806,6 +11991,7 @@ void main() {
 	exports.IS_BLOCKED = IS_BLOCKED;
 	exports.IS_LIGHT_PASSABLE = IS_LIGHT_PASSABLE;
 	exports.IS_WALKABLE = IS_WALKABLE;
+	exports.MAX_FLUID_BANDS = MAX_FLUID_BANDS;
 	exports.MAX_MASS = MAX_MASS;
 	exports.PALETTE_CHECK_MAX_COLORS = PALETTE_CHECK_MAX_COLORS;
 	exports.THEMES = THEMES;

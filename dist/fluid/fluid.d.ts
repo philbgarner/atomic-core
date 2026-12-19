@@ -39,7 +39,37 @@ export interface FluidField {
      * don't allocate a fresh `Float32Array` on every one of up to 300 ticks/sec.
      */
     scratch: Float32Array;
+    /**
+     * Whether thin fluid (under 0.15 mass) slowly evaporates in `stepFluid`.
+     * Public and safe to read, copy onto a rebuilt field, or toggle live.
+     * Set from `CreateFluidFieldOptions.evaporate` (default `true`).
+     */
+    evaporate: boolean;
+    /**
+     * Per fluid type id (index 0-15): 1 = static. A static type's cells never
+     * give mass in the fast or damped pass, so it stays exactly where it was
+     * placed (e.g. sand, mud). Other types still can't flow into its cells,
+     * because types never mix. Public and safe to read, copy onto a rebuilt
+     * field, or edit live. Set from `CreateFluidFieldOptions.staticTypes`.
+     */
+    staticType: Uint8Array;
 }
+/**
+ * One depth band of a fluid type's surface texture: an atlas frame shown
+ * wherever that cell's water depth is at least `minDepth`. See
+ * `FluidDef.bands`.
+ */
+export interface FluidBand {
+    /** `PackedAtlas` sprite name (rotation 0 only; rotated sprites are sampled unrotated). */
+    tile: string;
+    /**
+     * Minimum water depth at which this band starts, in floor steps (the same
+     * mass units as `FluidField.mass`). The first band always starts at 0.
+     */
+    minDepth: number;
+}
+/** Most depth bands a fluid type can use on the surface (extra bands are dropped with a warning). */
+export declare const MAX_FLUID_BANDS = 4;
 export interface FluidDef {
     /** Display name, e.g. for a HUD/tooltip. */
     name: string;
@@ -54,6 +84,16 @@ export interface FluidDef {
     glowColor?: [number, number, number];
     /** Additive glow strength. Default 0. */
     glowIntensity?: number;
+    /**
+     * Depth-banded surface textures (see `createFluidSurface`). Up to
+     * `MAX_FLUID_BANDS`; sorted by `minDepth`, the first forced to 0, repeated
+     * `minDepth`s dropped. Each cell of the surface shows exactly one band,
+     * the last whose `minDepth` <= that cell's depth (hard switch at cell
+     * edges, no blending), tinted by `color`. When set, the fixed
+     * `refractionIndex` ripple is skipped for this type. Omit for the plain
+     * colour + ripple look.
+     */
+    bands?: FluidBand[];
 }
 /** One full cell's worth of fluid. Everything else scales off this. */
 export declare const MAX_MASS = 1;
@@ -69,6 +109,10 @@ export declare const FLUID_VISIBLE_THRESHOLD = 0.01;
 export interface CreateFluidFieldOptions {
     isSolid?: Uint8Array;
     floorElevation?: Float32Array;
+    /** Whether thin fluid evaporates (see `FluidField.evaporate`). Default `true`. */
+    evaporate?: boolean;
+    /** Fluid type ids (1-15) that never flow (see `FluidField.staticType`). Others are ignored. */
+    staticTypes?: number[];
 }
 export declare function createFluidField(width: number, height: number, opts?: CreateFluidFieldOptions): FluidField;
 /**
@@ -83,8 +127,11 @@ export declare function createFluidField(width: number, height: number, opts?: C
  * decoupled from any renderer's `tileSize`/`offsetFactor`, so the tuned CA
  * constants above stay valid regardless of world-space scale. Convert to
  * world Y only at render time — see `rendering/fluidMask.ts`.
+ *
+ * `opts.evaporate` and `opts.staticTypes` are passed through to
+ * `createFluidField`.
  */
-export declare function fluidFieldFromDungeon(outputs: DungeonOutputs): FluidField;
+export declare function fluidFieldFromDungeon(outputs: DungeonOutputs, opts?: Pick<CreateFluidFieldOptions, "evaporate" | "staticTypes">): FluidField;
 export declare function stepFluid(field: FluidField, dt: number): void;
 export declare function fluidCellAt(f: FluidField, x: number, z: number): number;
 export declare function fluidDepthAt(f: FluidField, x: number, z: number): number;
