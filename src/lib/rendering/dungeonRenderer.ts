@@ -35,6 +35,7 @@ import {
 import type { FaceTileSpec, DirectionFaceMap } from "./tileAtlas";
 import { resolveTile } from "./tileAtlas";
 import { paintRotation, addRotation } from "./faceRotation";
+import { capCells } from "./cellCaps";
 export type { FaceTileSpec, DirectionFaceMap } from "./tileAtlas";
 import type { PackedAtlas, UvRect } from "./textureLoader";
 import { spriteToUvRect } from "./textureLoader";
@@ -204,6 +205,23 @@ export type DungeonRendererOptions = {
   /** Wall tile: string name or numeric tile index. Default: 0. */
   wallTile?: string | number;
   /**
+   * Default tile for cell top caps: a quad facing up, drawn on each cell's
+   * highest surface so the level looks covered from above (on top of a solid
+   * cell's walls, on the outside of an open cell's ceiling; open-sky cells
+   * get none). String name or numeric tile index. Default: none, so only
+   * cells with `top` paint (`SurfacePaintTarget.top`) get a cap. When set,
+   * every solid and non-sky open cell gets a cap. A cell's `top` paint
+   * stacks over it (its first tile replaces the default as the base). Caps
+   * are one-sided, so they are never seen from inside the level.
+   */
+  topTile?: string | number;
+  /**
+   * Which top caps are drawn: `solid` (caps on solid cells) and `open`
+   * (caps over open cells' ceilings). Both default to `true`. Change at
+   * runtime with `setTopVisibility()`; the setting survives rebuilds.
+   */
+  topVisibility?: TopVisibility;
+  /**
    * Per-direction tile overrides for wall faces.
    * Each entry may specify a different tile and/or UV rotation (0–3 × 90°).
    * Falls back to `wallTile` for any direction not specified.
@@ -302,6 +320,7 @@ export type DungeonRendererOptions = {
    *
    * - `floor`   — flat multiplier for floor faces. Default: `0.85`.
    * - `ceiling` — flat multiplier for ceiling faces. Default: `0.95`.
+   * - `top`     — flat multiplier for top caps (`topTile` / `top` paint). Default: `1`.
    * - `wallMin` — brightness for walls whose normal is perpendicular to the
    *               camera (side walls, dot product = 0). Default: `0.9`.
    * - `wallMax` — brightness for walls whose normal is parallel to the camera
@@ -312,6 +331,7 @@ export type DungeonRendererOptions = {
   surfaceLighting?: {
     floor?: number;
     ceiling?: number;
+    top?: number;
     wallMin?: number;
     wallMax?: number;
   };
@@ -387,6 +407,17 @@ export type DungeonRendererOptions = {
    * `performance.now`.
    */
   effectClock?: () => number;
+};
+
+/**
+ * Which cell top caps are drawn (see `DungeonRendererOptions.topTile`).
+ * An omitted field keeps its current value (`true` initially).
+ */
+export type TopVisibility = {
+  /** Caps on solid cells (on top of their walls). */
+  solid?: boolean;
+  /** Caps on open cells (on the outside of their ceilings). */
+  open?: boolean;
 };
 
 // ---------------------------------------------------------------------------
@@ -633,9 +664,17 @@ export type DungeonRenderer = {
   setSurfaceLighting(opts: {
     floor?: number;
     ceiling?: number;
+    top?: number;
     wallMin?: number;
     wallMax?: number;
   }): void;
+  /**
+   * Show or hide the cell top caps (see `DungeonRendererOptions.topTile`):
+   * `solid` for caps on solid cells, `open` for caps over open cells.
+   * Omitted fields keep their current value. Stored, so rebuilds keep it; no
+   * rebuild needed. Hidden caps are not pickable.
+   */
+  setTopVisibility(v: TopVisibility): void;
   /**
    * Update outside / sky-panel lighting at runtime. All fields are optional —
    * omit any field to leave its current value unchanged.
@@ -865,6 +904,7 @@ export function createDungeonRenderer(
   const sl = options.surfaceLighting ?? {};
   const floorLight = sl.floor ?? 0.85;
   const ceilLight = sl.ceiling ?? 0.95;
+  const topLight = sl.top ?? 1;
   const wallLightMin = sl.wallMin ?? 0.9;
   const wallLightMax = sl.wallMax ?? 1.1;
   const outsideLight = options.outsideLight ?? {};
@@ -881,6 +921,14 @@ export function createDungeonRenderer(
   const floorId = resolveTile(options.floorTile ?? 0, resolver);
   const ceilId = resolveTile(options.ceilTile ?? 0, resolver);
   const wallId = resolveTile(options.wallTile ?? 0, resolver);
+  // Top caps have no default unless topTile is given (null = none; distinct
+  // from tile id 0).
+  const topId: number | null =
+    options.topTile !== undefined ? resolveTile(options.topTile, resolver) : null;
+  const topVis = {
+    solid: options.topVisibility?.solid ?? true,
+    open: options.topVisibility?.open ?? true,
+  };
   const wallTiles = options.wallTiles;
   const floorSkirtTiles = options.floorSkirtTiles;
   const ceilSkirtTiles = options.ceilSkirtTiles;
@@ -1177,6 +1225,7 @@ export function createDungeonRenderer(
   let overlayFloor: OverlaySurface = defSurf;
   let overlayWall: OverlaySurface = defSurf;
   let overlayCeil: OverlaySurface = defSurf;
+  let overlayTop: OverlaySurface = defSurf;
   let overrideCeilSkirt: OverlaySurface = defSurf;
   let overrideFloorSkirt: OverlaySurface = defSurf;
   let overrideSkyPanels: OverlaySurface = defSurf;
@@ -1208,6 +1257,7 @@ export function createDungeonRenderer(
     const fd = new Float32Array(n);
     const wd = new Float32Array(n);
     const cd = new Float32Array(n);
+    const td = new Float32Array(n);
     const csd = new Float32Array(n);
     const fsd = new Float32Array(n);
     const spd = new Float32Array(n);
@@ -1237,6 +1287,7 @@ export function createDungeonRenderer(
       write(fd, paint.floor);
       write(wd, paint.wall);
       write(cd, paint.ceil);
+      write(td, paint.top);
       writeNullable(csd, paint.ceilSkirtBase);
       writeNullable(fsd, paint.floorSkirtBase);
       writeNullable(spd, paint.skyPanels);
@@ -1246,6 +1297,7 @@ export function createDungeonRenderer(
     if (overlayFloor !== defSurf) overlayFloor.tex.dispose();
     if (overlayWall !== defSurf) overlayWall.tex.dispose();
     if (overlayCeil !== defSurf) overlayCeil.tex.dispose();
+    if (overlayTop !== defSurf) overlayTop.tex.dispose();
     if (overrideCeilSkirt !== defSurf) overrideCeilSkirt.tex.dispose();
     if (overrideFloorSkirt !== defSurf) overrideFloorSkirt.tex.dispose();
     if (overrideSkyPanels !== defSurf) overrideSkyPanels.tex.dispose();
@@ -1254,6 +1306,7 @@ export function createDungeonRenderer(
     overlayFloor = { tex: makeOverlayTex(fd, width, height), data: fd };
     overlayWall = { tex: makeOverlayTex(wd, width, height), data: wd };
     overlayCeil = { tex: makeOverlayTex(cd, width, height), data: cd };
+    overlayTop = { tex: makeOverlayTex(td, width, height), data: td };
     overrideCeilSkirt = { tex: makeOverlayTex(csd, width, height), data: csd };
     overrideFloorSkirt = { tex: makeOverlayTex(fsd, width, height), data: fsd };
     overrideSkyPanels = { tex: makeOverlayTex(spd, width, height), data: spd };
@@ -1268,6 +1321,7 @@ export function createDungeonRenderer(
       floor?: string[];
       wall?: string[];
       ceil?: string[];
+      top?: string[];
       ceilSkirtBase?: (string | null)[];
       floorSkirtBase?: (string | null)[];
       skyPanels?: (string | null)[];
@@ -1310,6 +1364,7 @@ export function createDungeonRenderer(
     write(overlayFloor, paint.floor);
     write(overlayWall, paint.wall);
     write(overlayCeil, paint.ceil);
+    write(overlayTop, paint.top);
     writeNullable(overrideCeilSkirt, paint.ceilSkirtBase);
     writeNullable(overrideFloorSkirt, paint.floorSkirtBase);
     writeNullable(overrideSkyPanels, paint.skyPanels);
@@ -1363,6 +1418,7 @@ export function createDungeonRenderer(
     set(floorEdgeMat, overlayFloor.tex);
     set(wallMat, overlayWall.tex);
     set(ceilMat, overlayCeil.tex);
+    set(topMat, overlayTop.tex);
     set(ceilEdgeMat, overrideCeilSkirt.tex); // ideally, if there's no override, use overlayCeil as backup
     set(floorWallSkirtMat, overlayWall.tex);
     set(ceilWallSkirtMat, overlayWall.tex);
@@ -1433,6 +1489,10 @@ export function createDungeonRenderer(
   const ceilMat = packedAtlas
     ? makeAtlasMaterial(ceilLight)
     : new THREE.MeshStandardMaterial({ color: 0x222233 });
+  // Top caps: a fixed-brightness surface like the ceiling (surfaceLighting.top).
+  const topMat = packedAtlas
+    ? makeAtlasMaterial(topLight)
+    : new THREE.MeshStandardMaterial({ color: 0x333344 });
   const wallMat = packedAtlas
     ? makeAtlasMaterial(-1.0)
     : new THREE.MeshStandardMaterial({ color: 0x6b6070 });
@@ -1468,11 +1528,17 @@ export function createDungeonRenderer(
   let ceilWallSkirtMesh: THREE.InstancedMesh | null = null;
   let skyPanelMesh: THREE.InstancedMesh | null = null;
   let ceilingPanelMesh: THREE.InstancedMesh | null = null;
+  let capSolidMesh: THREE.InstancedMesh | null = null;
+  let capOpenMesh: THREE.InstancedMesh | null = null;
   let dungeonBuilt = false;
   // Per-cell texture rotations the current base meshes were built with, packed
-  // as floor | wall << 2 | ceil << 4. Only non-zero entries are stored.
-  // onCellPaint compares against this to decide whether a rebuild is needed.
+  // as floor | wall << 2 | ceil << 4 | top << 6, plus bit 8 when the cell has
+  // `top` paint. Only non-zero entries are stored. onCellPaint compares
+  // against this to decide whether a rebuild is needed.
   let builtRotations = new Map<string, number>();
+  const HAS_TOP_BIT = 1 << 8;
+  // The first `top` tile (the cap's base texture) each cell was built with.
+  let builtTopBase = new Map<string, string>();
   // A rotation-driven rebuild queued by onCellPaint. Many paint() calls in one
   // synchronous batch coalesce into one rebuild on the next microtask; any
   // build in between (e.g. the host calling rebuild()) cancels it.
@@ -1491,6 +1557,8 @@ export function createDungeonRenderer(
   let ceilWallSkirtCellMap: CellRef[] = [];
   let skyPanelCellMap: CellRef[] = [];
   let ceilingPanelCellMap: CellRef[] = [];
+  let capSolidCellMap: CellRef[] = [];
+  let capOpenCellMap: CellRef[] = [];
   // Fast lookup: InstancedMesh → its cell array.
   const meshToCellMap = new Map<THREE.InstancedMesh, CellRef[]>();
 
@@ -1935,12 +2003,16 @@ export function createDungeonRenderer(
     // faces only; skirts and sky/ceiling panels stay upright.
     const paintMap = game.dungeon.paintMap;
     builtRotations = new Map();
+    builtTopBase = new Map();
     for (const [key, p] of paintMap) {
       const packed =
         paintRotation(p, "floor") |
         (paintRotation(p, "wall") << 2) |
-        (paintRotation(p, "ceil") << 4);
+        (paintRotation(p, "ceil") << 4) |
+        (paintRotation(p, "top") << 6) |
+        (p.top?.length ? HAS_TOP_BIT : 0);
       if (packed !== 0) builtRotations.set(key, packed);
+      if (p.top?.length) builtTopBase.set(key, p.top[0]!);
     }
     function cellPaint(cx: number, cz: number) {
       return paintMap.get(`${cx},${cz}`);
@@ -1955,6 +2027,8 @@ export function createDungeonRenderer(
     ceilWallSkirtCellMap = [];
     skyPanelCellMap = [];
     ceilingPanelCellMap = [];
+    capSolidCellMap = [];
+    capOpenCellMap = [];
 
     const floors: THREE.Matrix4[] = [];
     const ceils: THREE.Matrix4[] = [];
@@ -2800,6 +2874,82 @@ export function createDungeonRenderer(
       meshToCellMap.set(ceilingPanelMesh, ceilingPanelCellMap);
     }
 
+    // Top caps (seen from above): one quad facing up per cell with `top`
+    // paint (or every cell when topTile is set), at the heights from
+    // cellCaps.ts. The base texture is the cell's first `top` tile, else
+    // topTile; the overlay texture carries the whole `top` stack over it.
+    // No AO. aCellFace.xy is the cap's own cell (overlay lookup); for a solid
+    // cap the normal slot points at the open neighbour whose ceiling set its
+    // height, so 'paletteBands' lights it from that cell like a wall face
+    // seen from there (the wall level; a solid cell's own light level is
+    // usually dark). Shaded lighting ignores the normal on fixed-brightness
+    // surfaces: caps there are lit by scene lights by distance, like ceilings.
+    const caps = capCells(
+      width,
+      height,
+      solid,
+      ceilOffData,
+      (x, z) => topId !== null || !!cellPaint(x, z)?.top?.length,
+      ceilingH,
+      offsetStep,
+    );
+    function buildCapMesh(
+      list: typeof caps.solid,
+      cellMap: CellRef[],
+      visible: boolean,
+    ): THREE.InstancedMesh | null {
+      if (list.length === 0) return null;
+      const mats: THREE.Matrix4[] = [];
+      const rects: UvRect[] = [];
+      const rots: number[] = [];
+      const cxs = new Float32Array(list.length);
+      const czs = new Float32Array(list.length);
+      const normals = new Float32Array(list.length * 2);
+      list.forEach((c, i) => {
+        const p = cellPaint(c.cx, c.cz);
+        const base = p?.top?.[0];
+        const id = base !== undefined && resolver ? resolver(base) : (topId ?? 0);
+        mats.push(
+          makeFaceMatrix(
+            (c.cx + 0.5) * tileSize,
+            c.y,
+            (c.cz + 0.5) * tileSize,
+            -HALF_PI,
+            0,
+            0,
+            tileSize,
+            tileSize,
+          ),
+        );
+        rects.push(getUvRect(id));
+        rots.push(paintRotation(p, "top"));
+        cxs[i] = c.cx;
+        czs[i] = c.cz;
+        normals[i * 2] = c.lightDx;
+        normals[i * 2 + 1] = c.lightDz;
+        cellMap.push({ cx: c.cx, cz: c.cz });
+      });
+      const mesh = buildInstancedMesh(
+        mats,
+        rects,
+        topMat,
+        !!packedAtlas,
+        undefined,
+        rots,
+        undefined,
+        cxs,
+        czs,
+        undefined,
+        normals,
+      );
+      mesh.visible = visible;
+      scene.add(mesh);
+      meshToCellMap.set(mesh, cellMap);
+      return mesh;
+    }
+    capSolidMesh = buildCapMesh(caps.solid, capSolidCellMap, topVis.solid);
+    capOpenMesh = buildCapMesh(caps.open, capOpenCellMap, topVis.open);
+
     // Build / sync the surface-painter overlay texture now that the dungeon is ready.
     rebuildOverlayTexture(width, height);
     syncOverlayUniforms(width, height);
@@ -3497,7 +3647,9 @@ export function createDungeonRenderer(
       ceilWallSkirtMesh,
       skyPanelMesh,
       ceilingPanelMesh,
-    ].filter((m): m is THREE.InstancedMesh => m !== null);
+      capSolidMesh,
+      capOpenMesh,
+    ].filter((m): m is THREE.InstancedMesh => m !== null && m.visible);
     if (pickable.length === 0) return null;
 
     const hits = raycaster.intersectObjects(
@@ -3592,6 +3744,8 @@ export function createDungeonRenderer(
     floorRotation?: number;
     wallRotation?: number;
     ceilRotation?: number;
+    top?: string[];
+    topRotation?: number;
   }) {
     updateOverlayCell(e.x, e.z, e);
     // A rotation lives in the base mesh instances, not the overlay texture,
@@ -3605,7 +3759,15 @@ export function createDungeonRenderer(
       (e.wallRotation !== undefined &&
         (e.wallRotation & 3) !== ((built >> 2) & 3)) ||
       (e.ceilRotation !== undefined &&
-        (e.ceilRotation & 3) !== ((built >> 4) & 3));
+        (e.ceilRotation & 3) !== ((built >> 4) & 3)) ||
+      (e.topRotation !== undefined &&
+        (e.topRotation & 3) !== ((built >> 6) & 3)) ||
+      // Gaining or losing `top` paint adds or removes a cap, and a new first
+      // tile changes the cap's base texture: both live in the mesh.
+      (e.top !== undefined &&
+        (!!e.top.length !== ((built & HAS_TOP_BIT) !== 0) ||
+          (e.top.length > 0 &&
+            e.top[0] !== builtTopBase.get(`${e.x},${e.z}`))));
     if (!changed || rotationRebuildQueued) return;
     rotationRebuildQueued = true;
     queueMicrotask(() => {
@@ -3654,6 +3816,8 @@ export function createDungeonRenderer(
       ceilWallSkirtMesh,
       skyPanelMesh,
       ceilingPanelMesh,
+      capSolidMesh,
+      capOpenMesh,
     ]) {
       if (mesh) {
         scene.remove(mesh);
@@ -3669,6 +3833,8 @@ export function createDungeonRenderer(
       ceilWallSkirtMesh =
       skyPanelMesh =
       ceilingPanelMesh =
+      capSolidMesh =
+      capOpenMesh =
         null;
     meshToCellMap.clear();
     for (const entry of layerEntries) {
@@ -3689,6 +3855,10 @@ export function createDungeonRenderer(
     if (overlayCeil !== defSurf) {
       overlayCeil.tex.dispose();
       overlayCeil = defSurf;
+    }
+    if (overlayTop !== defSurf) {
+      overlayTop.tex.dispose();
+      overlayTop = defSurf;
     }
     if (overrideCeilSkirt !== defSurf) {
       overrideCeilSkirt.tex.dispose();
@@ -3842,6 +4012,9 @@ export function createDungeonRenderer(
       if (opts.ceiling !== undefined && ceilMat instanceof THREE.ShaderMaterial)
         (ceilMat.uniforms["uSurfaceLight"] as { value: number }).value =
           opts.ceiling;
+      if (opts.top !== undefined && topMat instanceof THREE.ShaderMaterial)
+        (topMat.uniforms["uSurfaceLight"] as { value: number }).value =
+          opts.top;
       if (opts.wallMin !== undefined || opts.wallMax !== undefined) {
         for (const mat of atlasMaterials) {
           if (opts.wallMin !== undefined)
@@ -3852,6 +4025,12 @@ export function createDungeonRenderer(
               opts.wallMax;
         }
       }
+    },
+    setTopVisibility(v) {
+      if (typeof v?.solid === "boolean") topVis.solid = v.solid;
+      if (typeof v?.open === "boolean") topVis.open = v.open;
+      if (capSolidMesh) capSolidMesh.visible = topVis.solid;
+      if (capOpenMesh) capOpenMesh.visible = topVis.open;
     },
     setOutsideLight(opts) {
       if (
@@ -4045,6 +4224,7 @@ export function createDungeonRenderer(
       if (overlayFloor !== defSurf) overlayFloor.tex.dispose();
       if (overlayWall !== defSurf) overlayWall.tex.dispose();
       if (overlayCeil !== defSurf) overlayCeil.tex.dispose();
+      if (overlayTop !== defSurf) overlayTop.tex.dispose();
       if (overrideCeilSkirt !== defSurf) overrideCeilSkirt.tex.dispose();
       if (overrideFloorSkirt !== defSurf) overrideFloorSkirt.tex.dispose();
       if (overrideSkyPanels !== defSurf) overrideSkyPanels.tex.dispose();

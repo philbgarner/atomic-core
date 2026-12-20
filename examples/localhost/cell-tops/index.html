@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>atomic-core — Cell Tops Example</title>
+        <link rel="stylesheet" href="../basic/styles.css" />
+        <style>
+            #tops-panel {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                border-top: 1px solid var(--border);
+                padding-top: 12px;
+            }
+            #tops-panel button,
+            #tops-panel label {
+                font-family: inherit;
+                font-size: 10px;
+                color: var(--text);
+            }
+            #tops-panel button {
+                background: var(--panel);
+                border: 1px solid var(--border);
+                padding: 6px;
+                cursor: pointer;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="sidebar">
+            <h1>cell tops</h1>
+            <div id="stats">
+                Turn: <span id="turn">0</span><br />
+                Pos: <span id="pos">—</span>
+            </div>
+            <div id="tops-panel">
+                <button data-mode="topDown">Top down</button>
+                <button data-mode="thirdPerson">Third person (raised)</button>
+                <button data-mode="firstPerson">First person</button>
+                <label><input id="showSolid" type="checkbox" checked /> Solid tops</label>
+                <label><input id="showOpen" type="checkbox" checked /> Open tops</label>
+                <button id="togglePaint">Toggle top on party cell</button>
+                <button id="rotatePaint">Rotate party cell top</button>
+            </div>
+            <div id="controls">
+                WASD / Arrow keys — move<br />
+                Q / E — turn left / right<br />
+                <br />
+                Solid cells: grass tops.<br />
+                Open cells: tiled tops, a<br />
+                raised strip (stairs, turned<br />
+                by topRotation), a lowered<br />
+                strip, an open-sky cell and<br />
+                a 2x2 None block (no top).
+            </div>
+        </div>
+
+        <div id="canvas-wrap">
+            <div id="viewport"></div>
+        </div>
+
+        <script type="module">
+            import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.183.2/build/three.module.js";
+            window.THREE = THREE;
+        </script>
+        <script src="../../../dist/atomic-core.iife.js" defer></script>
+        <script src="./cell-tops.js" defer></script>
+    </body>
+</html>

@@ -75,7 +75,7 @@ export interface GameEventMap {
    * Emitted by `dungeon.paint()` and `dungeon.unpaint()`; `unpaint()` sends
    * every array empty and every rotation 0.
    */
-  'cell-paint': { x: number; z: number; floor?: string[]; wall?: string[]; ceil?: string[]; ceilSkirtBase?: (string | null)[]; floorSkirtBase?: (string | null)[]; skyPanels?: (string | null)[]; ceilingPanels?: (string | null)[]; floorRotation?: FaceRotation; wallRotation?: FaceRotation; ceilRotation?: FaceRotation };
+  'cell-paint': { x: number; z: number; floor?: string[]; wall?: string[]; ceil?: string[]; ceilSkirtBase?: (string | null)[]; floorSkirtBase?: (string | null)[]; skyPanels?: (string | null)[]; ceilingPanels?: (string | null)[]; floorRotation?: FaceRotation; wallRotation?: FaceRotation; ceilRotation?: FaceRotation; top?: string[]; topRotation?: FaceRotation };
   /**
    * A cell's solid flag changed via `dungeon.set()`. The renderer listens to
    * this event and calls `rebuild()` automatically — callers do not need to
