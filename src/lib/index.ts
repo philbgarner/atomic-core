@@ -97,5 +97,5 @@ export { createFluidField, fluidFieldFromDungeon, stepFluid, fluidCellAt, fluidD
 export type { FluidField, FluidDef, FluidBand, CreateFluidFieldOptions } from './fluid/fluid'
 export { createFluidMask, updateFluidMask, createFluidSurface } from './rendering/fluidMask'
 export type { FluidMask, FluidSurfaceOptions, FluidSurfaceHandle } from './rendering/fluidMask'
-export { createVoxelFluidSurface, normaliseVoxelBands, MAX_VOXEL_BANDS, MAX_VOXEL_FRAMES } from './rendering/fluidVoxels'
-export type { VoxelFluidBand, VoxelFluidLook, VoxelFluidSurfaceOptions, VoxelFluidSurfaceHandle } from './rendering/fluidVoxels'
+export { createVoxelFluidSurface, normaliseVoxelBands, normaliseVoxelFoam, MAX_VOXEL_BANDS, MAX_VOXEL_FRAMES, DEFAULT_VOXEL_FOAM_FADE_MS, SHEET_SCROLL_FRAMES, FALL_FROM_N, FALL_FROM_S, FALL_FROM_W, FALL_FROM_E } from './rendering/fluidVoxels'
+export type { VoxelFluidBand, VoxelFluidFoam, VoxelFluidLook, VoxelFluidSurfaceOptions, VoxelFluidSurfaceHandle } from './rendering/fluidVoxels'

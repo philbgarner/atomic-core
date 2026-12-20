@@ -38,6 +38,11 @@
                     <input id="speed-slider" type="range" min="0" max="1500" step="50" value="400" />
                     <span id="speed-value">400</span>
                 </div>
+                <div class="lighting-row">
+                    <label for="pour-toggle">Pour over rim <span class="tip" title="A source beside the pit's rim pours water over it each turn: foam on the pit cells it lands on and a falling sheet down the rim. Untick (or press 4) and the foam fades out once the water stops falling.">?</span></label>
+                    <input id="pour-toggle" type="checkbox" checked />
+                </div>
+                <button id="camera-toggle" type="button">Raised camera</button>
             </div>
             <div id="controls">
                 WASD / Arrow keys — move<br />
@@ -46,10 +51,12 @@
                 1 — pour water<br />
                 2 — pour lava<br />
                 3 — pour sand (static)<br />
+                4 — toggle the pour over the rim<br />
                 <br />
                 Voxel water: whole levels (7 per<br />
                 floor step), sharp cliffs, top<br />
-                textures by level, flow frames.
+                textures by level, flow frames,<br />
+                foam where water falls.
             </div>
         </div>
 

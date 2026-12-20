@@ -25,10 +25,24 @@
 // - Glyph pixels and sides are opaque; nothing fades with depth. Lit like a shaded floor (surface light x (ambient +
 //   point lights)), then fogged.
 //
+// - Foam under falling water (optional, per type: `VoxelFluidLook.foam`). The
+//   host works out where fluid falls each turn and passes one bitmask per
+//   cell to `setFoam()` (`FALL_FROM_N/S/W/E`: the directions fluid falls into
+//   that cell from). A marked cell shows foam over its top (atlas frames
+//   cycled every foam `frameMs`, tinted by the foam colour, or a flat colour
+//   wash without frames), and a falling sheet on each marked edge: a
+//   vertical quad set slightly into the landing cell, running from the upper
+//   cell's drawn top (or floor when dry) down to the landing cell's top (or
+//   floor), scrolling the same foam frames downward one tile height per
+//   `SHEET_SCROLL_FRAMES x frameMs`. When a cell stops being marked, its foam
+//   and sheets fade out linearly over `foamFadeMs` on `clock`. Foam is on or
+//   off per cell; the fade is the only partial strength.
+//
 // The band and frame are picked on the CPU and written into a per-vertex
 // `uv` attribute, so the shader has no per-type uniforms and no limit beyond
 // the band/frame caps. The uv buffer is rewritten only when some cell's
-// frame changes (checked in `onBeforeRender`) or on `sync()`.
+// frame changes (checked in `onBeforeRender`) or on `sync()`. Foam frames and
+// fade strengths are picked the same way, into their own attributes.
 
 import * as THREE from "three";
 import type { FluidField } from "../fluid/fluid";
@@ -41,6 +55,35 @@ import { spriteToUvRect } from "./textureLoader";
 export const MAX_VOXEL_BANDS = 8;
 /** Most flow frames a band may have; more are cut off with a warning. */
 export const MAX_VOXEL_FRAMES = 8;
+
+/** Default `VoxelFluidSurfaceOptions.foamFadeMs`: how long foam takes to fade once fluid stops falling. */
+export const DEFAULT_VOXEL_FOAM_FADE_MS = 600;
+/** A falling sheet scrolls one tile height every `SHEET_SCROLL_FRAMES x` the foam's `frameMs`. */
+export const SHEET_SCROLL_FRAMES = 4;
+/** `setFoam` mask bit: fluid falls into this cell from its north neighbour (z - 1). */
+export const FALL_FROM_N = 1;
+/** `setFoam` mask bit: fluid falls into this cell from its south neighbour (z + 1). */
+export const FALL_FROM_S = 2;
+/** `setFoam` mask bit: fluid falls into this cell from its west neighbour (x - 1). */
+export const FALL_FROM_W = 4;
+/** `setFoam` mask bit: fluid falls into this cell from its east neighbour (x + 1). */
+export const FALL_FROM_E = 8;
+
+/** How a fluid type's foam looks where it falls (see `VoxelFluidSurfaceHandle.setFoam`). */
+export interface VoxelFluidFoam {
+  /**
+   * `PackedAtlas` sprite names, cycled every `frameMs` on the foam top and the
+   * falling sheet (texels under 0.5 alpha are not foam). None = a flat colour
+   * wash at `opacity`. At most `MAX_VOXEL_FRAMES`.
+   */
+  frames?: string[];
+  /** 0-1 RGB: tints the frames' texels, or is the wash colour. Default white. */
+  color?: [number, number, number];
+  /** 0-1, foam over the fluid top and the sheet's alpha. Default 0.7. */
+  opacity?: number;
+  /** Milliseconds per foam frame; also sets the sheet's scroll speed. 0 = still (first frame, no scroll). Default 400. */
+  frameMs?: number;
+}
 
 /** One level range of a voxel fluid's top texture. */
 export interface VoxelFluidBand {
@@ -74,6 +117,8 @@ export interface VoxelFluidLook {
   shadeOpacity?: number;
   /** Milliseconds per flow frame. 0 = still (first frame only). Default 400. */
   frameMs?: number;
+  /** Foam where this type falls (see `setFoam`). Absent or null = this type never foams. */
+  foam?: VoxelFluidFoam | null;
 }
 
 export interface VoxelFluidSurfaceOptions {
@@ -100,15 +145,28 @@ export interface VoxelFluidSurfaceOptions {
   fogFar?: number;
   /** Offset each cell's flow frames by a fixed per-cell phase. Default true. */
   stagger?: boolean;
+  /** Milliseconds (on `clock`) foam and sheets take to fade out once a cell stops being marked in `setFoam`. Default 600. */
+  foamFadeMs?: number;
 }
 
 export interface VoxelFluidSurfaceHandle {
   mesh: THREE.Mesh;
   material: THREE.ShaderMaterial;
-  /** Recomputes levels, tops, sides, bands and frames from the field. Call after `stepFluid` (or after changing `mass`). */
+  /** Recomputes levels, tops, sides, bands, frames, falling sheets and foam from the field. Call after `stepFluid` (or after changing `mass`). */
   sync(): void;
   /** Replaces a type's look live (`null` = flat grey). Redraws on the next `sync()`, which this calls. */
   setLook(typeId: number, look: VoxelFluidLook | null): void;
+  /**
+   * Marks where fluid falls: one entry per field cell (`width x height`, index
+   * `z * width + x`), a bitmask of `FALL_FROM_N/S/W/E` (the directions fluid
+   * falls into that cell from); 0 = none, `null` = clear all. A marked cell
+   * whose type's look has foam (the landing cell's type, or the upper cell's
+   * when the landing cell is dry) shows foam on its top and a falling sheet on
+   * each marked edge at once; a cell that stops being marked fades out over
+   * `foamFadeMs`, keeping its last mask so the sheets fade with it. Calls
+   * `sync()`. Not kept by the field: pass the masks again after changing it.
+   */
+  setFoam(falls: ArrayLike<number> | null): void;
   /** Sets the surface's fog, normally the same values given to the renderer. */
   setFog(color: THREE.ColorRepresentation, near: number, far: number): void;
   /** Sets the fixed surface light multiplier. */
@@ -153,14 +211,47 @@ export function normaliseVoxelBands(
   return out;
 }
 
+/**
+ * Cleans a foam look: null/undefined (or a non-object) -> null; frames kept
+ * when they are non-blank strings and capped at `MAX_VOXEL_FRAMES`
+ * (`onTooMany` is called when any are cut); `color` kept when it is three
+ * finite numbers; `opacity` clamped 0..1 (default 0.7); `frameMs` at least 0
+ * (default 400). Returns a new object with every field filled.
+ */
+export function normaliseVoxelFoam(
+  foam: VoxelFluidFoam | null | undefined,
+  onTooMany?: () => void,
+): Required<VoxelFluidFoam> | null {
+  if (!foam || typeof foam !== "object") return null;
+  const frames = Array.isArray(foam.frames) ? foam.frames.filter((f) => typeof f === "string" && f.trim() !== "") : [];
+  if (frames.length > MAX_VOXEL_FRAMES) onTooMany?.();
+  const c = foam.color;
+  const color: [number, number, number] =
+    Array.isArray(c) && c.length === 3 && c.every((v) => typeof v === "number" && Number.isFinite(v)) ? [c[0]!, c[1]!, c[2]!] : [1, 1, 1];
+  const opacity = typeof foam.opacity === "number" && Number.isFinite(foam.opacity) ? Math.max(0, Math.min(1, foam.opacity)) : 0.7;
+  const frameMs = typeof foam.frameMs === "number" && Number.isFinite(foam.frameMs) ? Math.max(0, foam.frameMs) : 400;
+  return { frames: frames.slice(0, MAX_VOXEL_FRAMES), color, opacity, frameMs };
+}
+
 const VOXEL_VERT = /* glsl */ `
 attribute vec3 aColor;
 // Top: the shade's alpha (-1 = no shade); sides: 1.
 attribute float aShade;
 // Top: the band's foreground colour.
 attribute vec3 aFg;
-// -1 hidden, 0 textured top, 1 flat colour (sides, and tops without a texture).
+// -1 hidden, 0 textured top, 1 flat colour (sides, and tops without a texture), 2 falling sheet.
 attribute float aKind;
+// The quad's own 0..1 uv (on sheets v runs 0..height/tileSize, bottom to top).
+attribute vec2 aLocal;
+// The current foam frame's uv rect (x, y, w, h), or 0s for a flat wash.
+attribute vec4 aFoamRect;
+// Foam opacity x fade strength; 0 = no foam.
+attribute float aFoam;
+attribute vec3 aFoamColor;
+// Sheets: ms per tile of downward scroll; 0 = still.
+attribute float aScroll;
+
+uniform float uTime;
 
 varying vec2 vUv;
 varying vec3 vColor;
@@ -169,6 +260,11 @@ varying float vShade;
 varying float vKind;
 varying float vFogDist;
 varying vec3 vViewPos;
+varying vec2 vLocal;
+varying vec4 vFoamRect;
+varying float vFoam;
+varying vec3 vFoamColor;
+varying float vScrollOffset;
 
 void main() {
   vUv = uv;
@@ -176,6 +272,12 @@ void main() {
   vColor = aColor;
   vShade = aShade;
   vKind = aKind;
+  vLocal = aLocal;
+  vFoamRect = aFoamRect;
+  vFoam = aFoam;
+  vFoamColor = aFoamColor;
+  // Constant over a quad, so it is worked out here at full precision.
+  vScrollOffset = aScroll > 0.0 ? fract(uTime / aScroll) : 0.0;
   vec4 eyePos = modelViewMatrix * vec4(position, 1.0);
   vViewPos = eyePos.xyz;
   vFogDist = length(eyePos.xyz);
@@ -203,18 +305,52 @@ varying float vShade;
 varying float vKind;
 varying float vFogDist;
 varying vec3 vViewPos;
+varying vec2 vLocal;
+varying vec4 vFoamRect;
+varying float vFoam;
+varying vec3 vFoamColor;
+varying float vScrollOffset;
 
 void main() {
   if (vKind < -0.5) discard;
-  // Shade/background (or flat, or side) colour and its alpha.
-  vec3 color = vColor;
-  float alpha = vShade;
-  if (vKind < 0.5 && uHasAtlas > 0.5) {
-    vec4 texel = texture2D(uAtlas, vUv);
-    if (texel.a >= 0.5) {
-      // Glyph pixel: the texel tinted by the band's foreground colour, opaque.
-      color = texel.rgb * vFg;
-      alpha = 1.0;
+  vec3 color;
+  float alpha;
+  bool hasRect = vFoamRect.z > 0.0 && uHasAtlas > 0.5;
+  if (vKind > 1.5) {
+    // Falling sheet: the foam frames scrolling downward, or a flat wash.
+    color = vFoamColor;
+    alpha = vFoam;
+    if (hasRect) {
+      vec2 local = vec2(clamp(vLocal.x, 0.0, 1.0), fract(vLocal.y + vScrollOffset));
+      vec4 texel = texture2D(uAtlas, vFoamRect.xy + local * vFoamRect.zw);
+      if (texel.a < 0.5) discard;
+      color = texel.rgb * vFoamColor;
+    }
+  } else {
+    // Shade/background (or flat, or side) colour and its alpha.
+    color = vColor;
+    alpha = vShade;
+    if (vKind < 0.5 && uHasAtlas > 0.5) {
+      vec4 texel = texture2D(uAtlas, vUv);
+      if (texel.a >= 0.5) {
+        // Glyph pixel: the texel tinted by the band's foreground colour, opaque.
+        color = texel.rgb * vFg;
+        alpha = 1.0;
+      }
+    }
+    if (vFoam > 0.0) {
+      // Foam over the top: composited at alpha vFoam over the base.
+      vec3 foam = vFoamColor;
+      float f = vFoam;
+      if (hasRect) {
+        vec4 ft = texture2D(uAtlas, vFoamRect.xy + clamp(vLocal, 0.0, 1.0) * vFoamRect.zw);
+        foam = ft.rgb * vFoamColor;
+        if (ft.a < 0.5) f = 0.0;
+      }
+      float baseA = max(alpha, 0.0);
+      float a = f + baseA * (1.0 - f);
+      if (a > 0.0) color = (foam * f + color * baseA * (1.0 - f)) / a;
+      alpha = a;
     }
   }
   if (alpha <= 0.0) discard;
@@ -250,7 +386,17 @@ interface ResolvedBand {
   side: [number, number, number];
 }
 
+interface ResolvedFoam {
+  /** UV rect per frame, already inset (GL convention); null = unknown frame, draws a flat wash. Empty = flat wash. */
+  rects: ({ x: number; y: number; w: number; h: number } | null)[];
+  color: [number, number, number];
+  opacity: number;
+  frameMs: number;
+}
+
 interface ResolvedLook {
+  /** Foam where this type falls, or null for none. */
+  foam: ResolvedFoam | null;
   /** Shade (background) colour, or null for none. */
   shade: [number, number, number] | null;
   /** The flat colour without bands, and the side colour without a band: the shade, or grey. */
@@ -282,6 +428,9 @@ export function createVoxelFluidSurface(
   // Sides against a solid cell sit this far inside the cell so they don't
   // z-fight with the dungeon's wall face on the same plane.
   const SOLID_INSET = tileSize * 0.002;
+  // Falling sheets sit this far into the landing cell, in front of the
+  // dungeon's step face and the upper cell's side quad on the shared edge.
+  const SHEET_INSET = tileSize * 0.004;
 
   const warned = new Set<string>();
   const warnOnce = (key: string, msg: string): void => {
@@ -341,7 +490,29 @@ export function createVoxelFluidSurface(
 
   const looks = new Map<number, ResolvedLook>();
   const GREY: [number, number, number] = [0.5, 0.5, 0.5];
-  const FLAT_GREY: ResolvedLook = { shade: null, base: GREY, shadeOpacity: 1, frameMs: 0, bands: [] };
+  const FLAT_GREY: ResolvedLook = { foam: null, shade: null, base: GREY, shadeOpacity: 1, frameMs: 0, bands: [] };
+
+  function frameRect(name: string): { x: number; y: number; w: number; h: number } | null {
+    const sprite = packed?.getByName(name);
+    if (!sprite) {
+      if (packed) warnOnce(`tile:${name}`, `createVoxelFluidSurface: atlas has no frame "${name}"; it draws flat colour.`);
+      return null;
+    }
+    return spriteToUvRect(sprite);
+  }
+
+  function resolveFoam(id: number, look: VoxelFluidLook): ResolvedFoam | null {
+    const foam = normaliseVoxelFoam(look.foam, () =>
+      console.warn(`createVoxelFluidSurface: fluid type ${id} has more than ${MAX_VOXEL_FRAMES} foam frames; the rest are ignored.`),
+    );
+    if (!foam) return null;
+    if (foam.frames.length > 0 && !packed) {
+      warnOnce("noatlas-foam", "createVoxelFluidSurface: foam frames need options.packedAtlas; drawing a flat wash.");
+    }
+    if (foam.frames.length > 0 && packed) ensureAtlasTexture();
+    const rects = packed ? foam.frames.map(frameRect) : [];
+    return { rects, color: foam.color, opacity: foam.opacity, frameMs: foam.frameMs };
+  }
 
   function resolveLook(id: number, look: VoxelFluidLook): ResolvedLook {
     const shade: [number, number, number] | null = look.shadeColor ? [look.shadeColor[0], look.shadeColor[1], look.shadeColor[2]] : null;
@@ -357,16 +528,7 @@ export function createVoxelFluidSurface(
     }
     if (bands.length > 0 && packed) ensureAtlasTexture();
     const resolved: ResolvedBand[] = bands.map((band) => {
-      const rects = band.frames.map((name) => {
-        const sprite = packed?.getByName(name);
-        if (!sprite) {
-          if (packed) {
-            warnOnce(`tile:${name}`, `createVoxelFluidSurface: atlas has no frame "${name}"; it draws flat colour.`);
-          }
-          return null;
-        }
-        return spriteToUvRect(sprite);
-      });
+      const rects = band.frames.map(frameRect);
       const fg: [number, number, number] = band.color ? [band.color[0], band.color[1], band.color[2]] : [1, 1, 1];
       let side: [number, number, number] = shade ?? fg;
       if (!shade && packed) {
@@ -376,7 +538,7 @@ export function createVoxelFluidSurface(
       }
       return { fromLevel: band.fromLevel, rects, fg, side };
     });
-    return { shade, base: shade ?? GREY, shadeOpacity, frameMs, bands: resolved };
+    return { foam: resolveFoam(id, look), shade, base: shade ?? GREY, shadeOpacity, frameMs, bands: resolved };
   }
 
   for (const [idStr, look] of Object.entries(options.looks)) {
@@ -384,17 +546,25 @@ export function createVoxelFluidSurface(
     if (id > 0 && look) looks.set(id, resolveLook(id, look));
   }
 
-  // ── Geometry: per open cell, 1 top quad + 4 side quads (N, S, W, E) ──
+  // ── Geometry: per open cell, 1 top quad + 4 side quads (N, S, W, E) at
+  // quad c*5, then (after every cell's top and sides, so translucent sheets
+  // draw last) 4 falling-sheet quads (N, S, W, E) at quad SHEET0 + c*4. ──
   const cells: number[] = [];
   for (let i = 0; i < width * height; i++) if (!field.isSolid[i]) cells.push(i);
   const cellCount = cells.length;
-  const quadCount = cellCount * 5;
+  const SHEET0 = cellCount * 5;
+  const quadCount = cellCount * 9;
   const positions = new Float32Array(quadCount * 4 * 3);
   const uvs = new Float32Array(quadCount * 4 * 2);
   const colors = new Float32Array(quadCount * 4 * 3);
   const shades = new Float32Array(quadCount * 4);
   const fgs = new Float32Array(quadCount * 4 * 3).fill(1);
   const kinds = new Float32Array(quadCount * 4).fill(-1);
+  const locals = new Float32Array(quadCount * 4 * 2);
+  const foamRects = new Float32Array(quadCount * 4 * 4);
+  const foams = new Float32Array(quadCount * 4);
+  const foamColors = new Float32Array(quadCount * 4 * 3).fill(1);
+  const scrolls = new Float32Array(quadCount * 4);
   const indices = new Uint32Array(quadCount * 6);
   for (let q = 0; q < quadCount; q++) {
     const v = q * 4;
@@ -426,6 +596,8 @@ export function createVoxelFluidSurface(
     const z0 = z * tileSize;
     const z1 = z0 + tileSize;
     positions.set([x0, 0, z0, x1, 0, z0, x1, 0, z1, x0, 0, z1], c * 5 * 12);
+    // Top local uv: the north edge is the frame's top, like the band uvs.
+    locals.set([0, 1, 1, 1, 1, 0, 0, 0], c * 5 * 8);
   }
 
   const geometry = new THREE.BufferGeometry();
@@ -441,6 +613,16 @@ export function createVoxelFluidSurface(
   geometry.setAttribute("aShade", shadeAttr);
   geometry.setAttribute("aFg", fgAttr);
   geometry.setAttribute("aKind", kindAttr);
+  const localAttr = new THREE.BufferAttribute(locals, 2);
+  const foamRectAttr = new THREE.BufferAttribute(foamRects, 4);
+  const foamAttr = new THREE.BufferAttribute(foams, 1);
+  const foamColorAttr = new THREE.BufferAttribute(foamColors, 3);
+  const scrollAttr = new THREE.BufferAttribute(scrolls, 1);
+  geometry.setAttribute("aLocal", localAttr);
+  geometry.setAttribute("aFoamRect", foamRectAttr);
+  geometry.setAttribute("aFoam", foamAttr);
+  geometry.setAttribute("aFoamColor", foamColorAttr);
+  geometry.setAttribute("aScroll", scrollAttr);
   geometry.setIndex(new THREE.BufferAttribute(indices, 1));
   // Bounds cover the grid up to a generous height, since tops move every sync.
   geometry.boundingSphere = new THREE.Sphere(
@@ -457,13 +639,14 @@ export function createVoxelFluidSurface(
     uFogNear: { value: options.fogNear ?? tileSize * 6 },
     uFogFar: { value: options.fogFar ?? tileSize * 16 },
     uVoxelShade: { value: 1 },
+    uTime: { value: 0 },
   };
   const material = new THREE.ShaderMaterial({
     vertexShader: VOXEL_VERT,
     fragmentShader: VOXEL_FRAG,
     lights: true,
     uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.lights), ...ownUniforms },
-    // Glyph pixels and sides are opaque; only a translucent shade (background) blends.
+    // Glyph pixels and sides are opaque; only a translucent shade (background), foam and sheets blend.
     transparent: true,
     depthWrite: true,
     side: THREE.DoubleSide,
@@ -519,11 +702,149 @@ export function createVoxelFluidSurface(
 
   const levels = new Int32Array(width * height);
 
+  // ── Foam state, per open cell ──
+  const foamFadeMs = Math.max(0, options.foamFadeMs ?? DEFAULT_VOXEL_FOAM_FADE_MS);
+  // The fall mask the cell shows (kept while it fades).
+  const foamMask = new Uint8Array(cellCount);
+  // The fluid type whose foam look the cell uses (0 = none).
+  const foamType = new Uint8Array(cellCount);
+  // 1 = marked in the last setFoam (full strength); 0 = fading or off.
+  const foamTarget = new Uint8Array(cellCount);
+  // While fading: the strength it started from and when (clock ms).
+  const fadeFrom = new Float32Array(cellCount);
+  const fadeStart = new Float64Array(cellCount);
+  const foamFrame = new Int16Array(cellCount).fill(-1);
+  // Cells fading out, and cells whose foam frames animate.
+  let fading: number[] = [];
+  let foamAnimated: number[] = [];
+
+  function foamLookOf(t: number): ResolvedFoam | null {
+    return t > 0 ? (looks.get(t)?.foam ?? null) : null;
+  }
+
+  /** The type whose foam a cell marked with `mask` uses: the landing cell's when wet, else a wet upper cell's; 0 = none foams. */
+  function pickFoamType(c: number, mask: number): number {
+    const i = cells[c]!;
+    const wet = (k: number): boolean => fluidLevel(field.mass[k]!, levelsPerStep) > 0;
+    if (wet(i)) return foamLookOf(field.cellType[i]!) ? field.cellType[i]! : 0;
+    for (const needWet of [true, false]) {
+      for (let n = 0; n < 4; n++) {
+        if (!(mask & (1 << n))) continue;
+        const u = neighbours[c * 4 + n]!;
+        if (u < 0 || (needWet && !wet(u))) continue;
+        if (foamLookOf(field.cellType[u]!)) return field.cellType[u]!;
+      }
+    }
+    return 0;
+  }
+
+  function foamStrength(c: number, now: number): number {
+    if (foamTarget[c]) return 1;
+    if (fadeFrom[c]! <= 0 || foamFadeMs <= 0) return 0;
+    return Math.max(0, fadeFrom[c]! * (1 - (now - fadeStart[c]!) / foamFadeMs));
+  }
+
+  function foamFrameAt(c: number, foam: ResolvedFoam, now: number): number {
+    const n = foam.rects.length;
+    if (n <= 1 || foam.frameMs <= 0) return 0;
+    const f = Math.floor(now / foam.frameMs + phase[c]! * n);
+    return ((f % n) + n) % n;
+  }
+
+  /** Writes the foam frame rect onto a cell's top and its 4 sheets. */
+  function writeFoamRect(c: number, foam: ResolvedFoam | null, frame: number): void {
+    const rect = foam && atlasTex ? (foam.rects[frame] ?? null) : null;
+    const ex = texelU * 0.01;
+    const ey = texelV * 0.01;
+    const r0 = rect ? rect.x + ex : 0;
+    const r1 = rect ? rect.y + ey : 0;
+    const r2 = rect ? rect.w - 2 * ex : 0;
+    const r3 = rect ? rect.h - 2 * ey : 0;
+    for (const q of [c * 5, SHEET0 + c * 4, SHEET0 + c * 4 + 1, SHEET0 + c * 4 + 2, SHEET0 + c * 4 + 3]) {
+      for (let v = 0; v < 4; v++) foamRects.set([r0, r1, r2, r3], (q * 4 + v) * 4);
+    }
+  }
+
+  /** Writes a cell's foam alpha (opacity x strength) onto its top (when shown) and its 4 sheets. */
+  function writeFoamAlpha(c: number, foam: ResolvedFoam | null, strength: number): void {
+    const a = foam ? foam.opacity * strength : 0;
+    const top = c * 5 * 4;
+    foams.fill(levels[cells[c]!]! > 0 ? a : 0, top, top + 4);
+    const sheet = (SHEET0 + c * 4) * 4;
+    foams.fill(a, sheet, sheet + 16);
+  }
+
+  /**
+   * Places (or hides) a cell's 4 falling sheets from the current levels and
+   * writes all its foam attributes. Returns whether its foam frames animate.
+   */
+  function syncFoamCell(c: number, now: number): boolean {
+    const i = cells[c]!;
+    const strength = foamStrength(c, now);
+    if (strength <= 0 && foamMask[c]) {
+      // A finished fade: forget the mask.
+      foamMask[c] = 0;
+      foamType[c] = 0;
+      fadeFrom[c] = 0;
+    }
+    if (foamTarget[c]) {
+      // Types can change under the field (re-picked each sync while marked).
+      const t = pickFoamType(c, foamMask[c]!);
+      if (t) foamType[c] = t;
+    }
+    const foam = strength > 0 ? foamLookOf(foamType[c]!) : null;
+    const mask = foam ? foamMask[c]! : 0;
+    const sheetQ = SHEET0 + c * 4;
+    const level = levels[i]!;
+    const floor = field.floorElevation[i]! * worldUnitsPerStep;
+    const bottom = level > 0 ? topY(i, level) : floor;
+    const x = i % width;
+    const z = (i - x) / width;
+    const x0 = x * tileSize;
+    const x1 = x0 + tileSize;
+    const z0 = z * tileSize;
+    const z1 = z0 + tileSize;
+    const scroll = foam && foam.frameMs > 0 ? SHEET_SCROLL_FRAMES * foam.frameMs : 0;
+    for (let n = 0; n < 4; n++) {
+      const q = sheetQ + n;
+      const u = neighbours[c * 4 + n]!;
+      let top = -Infinity;
+      if (mask & (1 << n) && u >= 0) {
+        top = levels[u]! > 0 ? topY(u, levels[u]!) : field.floorElevation[u]! * worldUnitsPerStep;
+      }
+      if (top - bottom <= 1e-6) {
+        kinds.fill(-1, q * 4, q * 4 + 4);
+        continue;
+      }
+      let ax: number, az: number, bx: number, bz: number;
+      if (n === 0) [ax, az, bx, bz] = [x0, z0 + SHEET_INSET, x1, z0 + SHEET_INSET];
+      else if (n === 1) [ax, az, bx, bz] = [x0, z1 - SHEET_INSET, x1, z1 - SHEET_INSET];
+      else if (n === 2) [ax, az, bx, bz] = [x0 + SHEET_INSET, z0, x0 + SHEET_INSET, z1];
+      else [ax, az, bx, bz] = [x1 - SHEET_INSET, z0, x1 - SHEET_INSET, z1];
+      positions.set([ax, top, az, bx, top, bz, bx, bottom, bz, ax, bottom, az], q * 12);
+      const h = (top - bottom) / tileSize;
+      locals.set([0, h, 1, h, 1, 0, 0, 0], q * 8);
+      kinds.fill(2, q * 4, q * 4 + 4);
+      scrolls.fill(scroll, q * 4, q * 4 + 4);
+    }
+    const frame = foam ? foamFrameAt(c, foam, now) : 0;
+    foamFrame[c] = foam ? frame : -1;
+    writeFoamRect(c, foam, frame);
+    writeFoamAlpha(c, foam, strength);
+    const col = foam ? foam.color : [1, 1, 1];
+    for (const q of [c * 5, sheetQ, sheetQ + 1, sheetQ + 2, sheetQ + 3]) {
+      for (let v = 0; v < 4; v++) foamColors.set(col, (q * 4 + v) * 3);
+    }
+    return !!foam && foam.rects.length > 1 && foam.frameMs > 0;
+  }
+
   function sync(): void {
     for (let c = 0; c < cellCount; c++) levels[cells[c]!] = fluidLevel(field.mass[cells[c]!]!, levelsPerStep);
     const now = clock();
     animated = [];
+    foamAnimated = [];
     for (let c = 0; c < cellCount; c++) {
+      if (syncFoamCell(c, now)) foamAnimated.push(c);
       const i = cells[c]!;
       const level = levels[i]!;
       const quad0 = c * 5;
@@ -592,18 +913,49 @@ export function createVoxelFluidSurface(
     }
     ownUniforms.uAtlas.value = atlasTex;
     ownUniforms.uHasAtlas.value = atlasTex ? 1 : 0;
+    fading = [...new Set(fading)].filter((c) => !foamTarget[c] && foamStrength(c, now) > 0);
     posAttr.needsUpdate = true;
     uvAttr.needsUpdate = true;
     colorAttr.needsUpdate = true;
     shadeAttr.needsUpdate = true;
     fgAttr.needsUpdate = true;
     kindAttr.needsUpdate = true;
+    localAttr.needsUpdate = true;
+    foamRectAttr.needsUpdate = true;
+    foamAttr.needsUpdate = true;
+    foamColorAttr.needsUpdate = true;
+    scrollAttr.needsUpdate = true;
   }
 
-  // Flow frames: swap a cell's top uvs only when its frame index changes.
-  mesh.onBeforeRender = () => {
-    if (animated.length === 0) return;
+  function setFoam(falls: ArrayLike<number> | null): void {
     const now = clock();
+    for (let c = 0; c < cellCount; c++) {
+      const i = cells[c]!;
+      const mask = falls ? (Number(falls[i]) || 0) & 15 : 0;
+      const t = mask ? pickFoamType(c, mask) : 0;
+      if (t) {
+        foamTarget[c] = 1;
+        foamMask[c] = mask;
+        foamType[c] = t;
+        fadeFrom[c] = 1;
+        continue;
+      }
+      if (foamTarget[c]) {
+        // Was marked: fade from full strength, keeping the last mask and type.
+        foamTarget[c] = 0;
+        fadeFrom[c] = 1;
+        fadeStart[c] = now;
+        if (foamFadeMs > 0) fading.push(c);
+      }
+    }
+    sync();
+  }
+
+  // Flow and foam frames: swap a cell's uvs only when its frame index
+  // changes; fading foam rewrites its alpha each frame until it reaches 0.
+  mesh.onBeforeRender = () => {
+    const now = clock();
+    ownUniforms.uTime.value = now;
     let dirty = false;
     for (const c of animated) {
       const f = frameAt(c, now);
@@ -617,6 +969,41 @@ export function createVoxelFluidSurface(
       kindAttr.needsUpdate = true;
       shadeAttr.needsUpdate = true;
     }
+    let rectDirty = false;
+    for (const c of foamAnimated) {
+      const foam = foamLookOf(foamType[c]!);
+      if (!foam) continue;
+      const f = foamFrameAt(c, foam, now);
+      if (f === foamFrame[c]) continue;
+      foamFrame[c] = f;
+      writeFoamRect(c, foam, f);
+      rectDirty = true;
+    }
+    if (rectDirty) foamRectAttr.needsUpdate = true;
+    if (fading.length > 0) {
+      let ended = false;
+      for (const c of fading) {
+        const strength = foamStrength(c, now);
+        writeFoamAlpha(c, foamLookOf(foamType[c]!), strength);
+        if (strength <= 0) ended = true;
+      }
+      foamAttr.needsUpdate = true;
+      if (ended) {
+        // Hide the finished sheets (syncFoamCell forgets their masks).
+        fading = fading.filter((c) => {
+          if (foamStrength(c, now) > 0) return true;
+          syncFoamCell(c, now);
+          foamAnimated = foamAnimated.filter((a) => a !== c);
+          return false;
+        });
+        kindAttr.needsUpdate = true;
+        posAttr.needsUpdate = true;
+        foamRectAttr.needsUpdate = true;
+        foamColorAttr.needsUpdate = true;
+        scrollAttr.needsUpdate = true;
+        localAttr.needsUpdate = true;
+      }
+    }
   };
 
   sync();
@@ -625,6 +1012,7 @@ export function createVoxelFluidSurface(
     mesh,
     material,
     sync,
+    setFoam,
     setLook(typeId, look) {
       if (typeId <= 0) return;
       if (look) looks.set(typeId, resolveLook(typeId, look));

@@ -7,7 +7,14 @@
 // optional shade colour is mixed over them, and the surface is opaque and
 // lit like the floor.
 //
-// Controls: WASD/arrows to move, Q/E to turn, 1 pours water, 2 lava, 3 sand.
+// Foam: a source on the floor beside the pit's rim pours water over it each
+// turn (a drain at the pit's middle keeps the level steady). After every
+// step, fallMask() compares the masses before and after and marks the pit
+// cells water fell into; setFoam() then draws foam on their tops and a
+// falling sheet down the rim. Stop the pour and the foam fades out.
+//
+// Controls: WASD/arrows to move, Q/E to turn, 1 pours water, 2 lava, 3 sand,
+// 4 toggles the pour over the rim, Space waits a turn.
 
 const {
   createGame,
@@ -19,6 +26,11 @@ const {
   stepFluid,
   createVoxelFluidSurface,
   placeFluidCircle,
+  fluidLevel,
+  FALL_FROM_N,
+  FALL_FROM_S,
+  FALL_FROM_W,
+  FALL_FROM_E,
 } = AtomicCore;
 
 // ---------------------------------------------------------------------------
@@ -34,6 +46,8 @@ const shadeSliderEl = document.getElementById("shade-slider");
 const shadeValueEl = document.getElementById("shade-value");
 const speedSliderEl = document.getElementById("speed-slider");
 const speedValueEl = document.getElementById("speed-value");
+const pourEl = document.getElementById("pour-toggle");
+const cameraBtnEl = document.getElementById("camera-toggle");
 
 // ---------------------------------------------------------------------------
 // Create game
@@ -79,6 +93,12 @@ let packedAtlas = null;
 let fluidField = null;
 let fluidSurface = null;
 let prepared = false;
+// The pour over the pit's rim: a source cell on the flat floor and a drain
+// cell at the pit's deepest point (field indices), and whether it runs.
+let pourSource = -1;
+let pourDrain = -1;
+let pouring = true;
+const POUR_PER_TURN = 0.6;
 
 // Water's top textures by level range (7 levels per floor step). The pit
 // shows level 1-2 on its rim, 3-6 a ring in, and 7+ in the deep middle. The
@@ -94,6 +114,15 @@ const WATER_LOOK = {
   shadeColor: [0.1, 0.25, 0.7],
   shadeOpacity: 0.6,
   frameMs: 400,
+  // Foam where water falls: two frames tinted pale blue-white, cycled every
+  // 250 ms over the landing cell's top; the falling sheet down the rim
+  // scrolls the same frames downward one tile per 4 x 250 ms.
+  foam: {
+    frames: ["water_2vertical.png", "water_2horizontal.png"],
+    color: [0.85, 0.95, 1],
+    opacity: 0.8,
+    frameMs: 250,
+  },
 };
 const LAVA_LOOK = { shadeColor: [0.95, 0.35, 0.08] };
 const SAND_LOOK = { shadeColor: [0.85, 0.72, 0.45] };
@@ -177,6 +206,10 @@ game.events.on("turn", () => {
       }
     }
 
+    // The pour: just outside the pit's north rim, draining at the middle.
+    pourSource = (pitCenter.z - pitRadius - 1) * width + pitCenter.x;
+    pourDrain = pitCenter.z * width + pitCenter.x;
+
     // Dim the renderer's ambient light and hang a point light over the pit
     // so the surface's lighting falloff is visible.
     renderer.scene.traverse((o) => {
@@ -213,7 +246,11 @@ async function init() {
     floorTile: "flagstone_floor_stone.png",
     ceilTile: "plaster_ceiling.png",
     wallTile: "brick_wall_stone.png",
+    // Caps over solid cells, shown only by the raised camera (button).
+    topTile: "concrete_stone.png",
+    topVisibility: { solid: false, open: false },
   });
+  window.renderer = renderer;
 
   game.generate();
 }
@@ -239,10 +276,61 @@ game.events.on("turn", ({ turn }) => {
   turnEl.textContent = String(turn);
   updateStats();
   if (fluidField) {
-    stepFluid(fluidField, FLUID_DT_PER_TURN);
-    fluidSurface.sync();
+    const f = fluidField;
+    if (pouring && pourSource >= 0 && !f.isSolid[pourSource]) {
+      f.cellType[pourSource] = 1;
+      f.mass[pourSource] += POUR_PER_TURN;
+      f.mass[pourDrain] = Math.max(0, f.mass[pourDrain] - POUR_PER_TURN);
+    }
+    const before = f.mass.slice();
+    const beforeType = f.cellType.slice();
+    stepFluid(f, FLUID_DT_PER_TURN);
+    // setFoam syncs the surface too.
+    fluidSurface.setFoam(fallMask(f, before, beforeType, 7));
   }
 });
+
+// ---------------------------------------------------------------------------
+// Where water fell this step, as setFoam's per-cell FALL_FROM_* bitmask. A
+// cell j is marked from neighbour u when u held visible water before the
+// step and lost some during it, u's floor is higher than j's, j is dry or
+// holds the same type, and u's surface before was at least `minDrop` levels
+// above j's after. (A host would do this per fluid type; this demo only
+// foams water.)
+// ---------------------------------------------------------------------------
+
+const FALL_BITS = [FALL_FROM_N, FALL_FROM_S, FALL_FROM_W, FALL_FROM_E];
+const FALL_DX = [0, 0, -1, 1];
+const FALL_DZ = [-1, 1, 0, 0];
+
+function fallMask(f, before, beforeType, minDrop) {
+  const { width, height, isSolid, floorElevation, mass, cellType } = f;
+  const out = new Uint8Array(width * height);
+  const surface = (i, m) => {
+    const level = fluidLevel(m[i]);
+    return Math.round(floorElevation[i] * 7) + level;
+  };
+  for (let z = 0; z < height; z++) {
+    for (let x = 0; x < width; x++) {
+      const j = z * width + x;
+      if (isSolid[j]) continue;
+      for (let n = 0; n < 4; n++) {
+        const ux = x + FALL_DX[n];
+        const uz = z + FALL_DZ[n];
+        if (ux < 0 || ux >= width || uz < 0 || uz >= height) continue;
+        const u = uz * width + ux;
+        const t = beforeType[u];
+        if (isSolid[u] || t !== 1) continue;
+        if (fluidLevel(before[u]) < 1 || !(mass[u] < before[u] - 1e-4)) continue;
+        if (!(floorElevation[u] > floorElevation[j] + 1e-6)) continue;
+        if (fluidLevel(mass[j]) > 0 && cellType[j] !== t) continue;
+        const landing = fluidLevel(mass[j]) > 0 ? surface(j, mass) : Math.round(floorElevation[j] * 7);
+        if (surface(u, before) - landing >= minDrop) out[j] |= FALL_BITS[n];
+      }
+    }
+  }
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // Keyboard input — movement plus fluid pouring (1 = water, 2 = lava)
@@ -320,6 +408,9 @@ window.addEventListener("keydown", (event) => {
   } else if (event.key === "3") {
     placeFluidCircle(fluidField, game.player.x, game.player.z, 2, SAND, POUR_AMOUNT);
     addLog("Poured sand", "turn");
+  } else if (event.key === "4") {
+    setPouring(!pouring);
+    return;
   } else {
     return;
   }
@@ -348,6 +439,33 @@ function updateStats() {
 // ---------------------------------------------------------------------------
 // Shade opacity and flow speed for water (setLook replaces the whole look).
 // ---------------------------------------------------------------------------
+
+// The pour over the rim: stopping it lets the foam fade once water stops
+// falling (a turn or two later, as the source cell drains).
+function setPouring(on) {
+  pouring = on;
+  pourEl.checked = on;
+  addLog(on ? "Pouring over the rim" : "Pour stopped", "turn");
+}
+pourEl.addEventListener("change", () => setPouring(pourEl.checked));
+
+// A raised, tilted camera above the ceilings, with caps on the solid cells
+// (open cells uncapped so the pit stays in view).
+let raised = false;
+cameraBtnEl.addEventListener("click", () => {
+  raised = !raised;
+  if (raised) {
+    renderer.setCameraMode("thirdPerson", { offset: { x: 0, y: TILE_SIZE * 4, z: TILE_SIZE * 3.5 } });
+    renderer.setTopVisibility({ solid: true, open: false });
+  } else {
+    renderer.setCameraMode("firstPerson");
+    renderer.setTopVisibility({ solid: false, open: false });
+  }
+  cameraBtnEl.textContent = raised ? "First-person camera" : "Raised camera";
+});
+
+window.game = game;
+window.getFluidSurface = () => fluidSurface;
 
 shadeSliderEl.addEventListener("input", () => {
   WATER_LOOK.shadeOpacity = parseFloat(shadeSliderEl.value);
