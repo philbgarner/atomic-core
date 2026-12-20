@@ -9,7 +9,10 @@ export { loadTextureAtlas, loadMultiAtlas, resolveSprite, toFaceRotation, packed
 export type { AtlasFrameRect, AtlasFrame, TextureAtlasJson, AtlasSource, PackedSprite, PackedAtlas, LoadingOptions, UvRect } from './rendering/textureLoader';
 export { THEMES, THEME_KEYS, resolveTheme, registerTheme, getTheme } from './dungeon/themes';
 export type { ThemeDef, ThemeSelector } from './dungeon/themes';
-export type { DungeonRendererOptions, DungeonRenderer, CellInfo, FaceTileSpec, DirectionFaceMap, LayerTarget, LayerFaceResult, LayerSpec, LayerHandle, SpriteMap, SkyboxFaces, SkyboxOptions, CameraMode, CameraOffset, CameraTarget } from './rendering/dungeonRenderer';
+export type { DungeonRendererOptions, DungeonRenderer, CellInfo, FaceTileSpec, DirectionFaceMap, LayerTarget, LayerFaceResult, LayerSpec, LayerHandle, SpriteMap, SkyboxFaces, SkyboxOptions, CameraMode, CameraOffset, CameraTarget, TopVisibility } from './rendering/dungeonRenderer';
+export { capCells, ceilingTopY } from './rendering/cellCaps';
+export type { CapCell, CapCells } from './rendering/cellCaps';
+export { packFaceTint } from './rendering/atlasGeometry';
 export { loadSkybox } from './rendering/skybox';
 export type { SpriteLayer, AngleOverride, AngleKey } from './rendering/billboardSprites';
 export { registerBillboardEffect, hasBillboardEffect, BILLBOARD_EFFECT_MAX_MARGIN } from './rendering/billboardEffects';
@@ -53,6 +56,6 @@ export { createFluidField, fluidFieldFromDungeon, stepFluid, fluidCellAt, fluidD
 export type { FluidField, FluidDef, FluidBand, CreateFluidFieldOptions } from './fluid/fluid';
 export { createFluidMask, updateFluidMask, createFluidSurface } from './rendering/fluidMask';
 export type { FluidMask, FluidSurfaceOptions, FluidSurfaceHandle } from './rendering/fluidMask';
-export { createVoxelFluidSurface, normaliseVoxelBands, MAX_VOXEL_BANDS, MAX_VOXEL_FRAMES } from './rendering/fluidVoxels';
-export type { VoxelFluidBand, VoxelFluidLook, VoxelFluidSurfaceOptions, VoxelFluidSurfaceHandle } from './rendering/fluidVoxels';
+export { createVoxelFluidSurface, normaliseVoxelBands, normaliseVoxelFoam, MAX_VOXEL_BANDS, MAX_VOXEL_FRAMES, DEFAULT_VOXEL_FOAM_FADE_MS, SHEET_SCROLL_FRAMES, FALL_FROM_N, FALL_FROM_S, FALL_FROM_W, FALL_FROM_E } from './rendering/fluidVoxels';
+export type { VoxelFluidBand, VoxelFluidFoam, VoxelFluidLook, VoxelFluidSurfaceOptions, VoxelFluidSurfaceHandle } from './rendering/fluidVoxels';
 //# sourceMappingURL=index.d.ts.map

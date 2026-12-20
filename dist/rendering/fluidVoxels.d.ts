@@ -6,6 +6,33 @@ import * as THREE from "three";
 export declare const MAX_VOXEL_BANDS = 8;
 /** Most flow frames a band may have; more are cut off with a warning. */
 export declare const MAX_VOXEL_FRAMES = 8;
+/** Default `VoxelFluidSurfaceOptions.foamFadeMs`: how long foam takes to fade once fluid stops falling. */
+export declare const DEFAULT_VOXEL_FOAM_FADE_MS = 600;
+/** A falling sheet scrolls one tile height every `SHEET_SCROLL_FRAMES x` the foam's `frameMs`. */
+export declare const SHEET_SCROLL_FRAMES = 4;
+/** `setFoam` mask bit: fluid falls into this cell from its north neighbour (z - 1). */
+export declare const FALL_FROM_N = 1;
+/** `setFoam` mask bit: fluid falls into this cell from its south neighbour (z + 1). */
+export declare const FALL_FROM_S = 2;
+/** `setFoam` mask bit: fluid falls into this cell from its west neighbour (x - 1). */
+export declare const FALL_FROM_W = 4;
+/** `setFoam` mask bit: fluid falls into this cell from its east neighbour (x + 1). */
+export declare const FALL_FROM_E = 8;
+/** How a fluid type's foam looks where it falls (see `VoxelFluidSurfaceHandle.setFoam`). */
+export interface VoxelFluidFoam {
+    /**
+     * `PackedAtlas` sprite names, cycled every `frameMs` on the foam top and the
+     * falling sheet (texels under 0.5 alpha are not foam). None = a flat colour
+     * wash at `opacity`. At most `MAX_VOXEL_FRAMES`.
+     */
+    frames?: string[];
+    /** 0-1 RGB: tints the frames' texels, or is the wash colour. Default white. */
+    color?: [number, number, number];
+    /** 0-1, foam over the fluid top and the sheet's alpha. Default 0.7. */
+    opacity?: number;
+    /** Milliseconds per foam frame; also sets the sheet's scroll speed. 0 = still (first frame, no scroll). Default 400. */
+    frameMs?: number;
+}
 /** One level range of a voxel fluid's top texture. */
 export interface VoxelFluidBand {
     /**
@@ -37,6 +64,8 @@ export interface VoxelFluidLook {
     shadeOpacity?: number;
     /** Milliseconds per flow frame. 0 = still (first frame only). Default 400. */
     frameMs?: number;
+    /** Foam where this type falls (see `setFoam`). Absent or null = this type never foams. */
+    foam?: VoxelFluidFoam | null;
 }
 export interface VoxelFluidSurfaceOptions {
     tileSize: number;
@@ -62,14 +91,27 @@ export interface VoxelFluidSurfaceOptions {
     fogFar?: number;
     /** Offset each cell's flow frames by a fixed per-cell phase. Default true. */
     stagger?: boolean;
+    /** Milliseconds (on `clock`) foam and sheets take to fade out once a cell stops being marked in `setFoam`. Default 600. */
+    foamFadeMs?: number;
 }
 export interface VoxelFluidSurfaceHandle {
     mesh: THREE.Mesh;
     material: THREE.ShaderMaterial;
-    /** Recomputes levels, tops, sides, bands and frames from the field. Call after `stepFluid` (or after changing `mass`). */
+    /** Recomputes levels, tops, sides, bands, frames, falling sheets and foam from the field. Call after `stepFluid` (or after changing `mass`). */
     sync(): void;
     /** Replaces a type's look live (`null` = flat grey). Redraws on the next `sync()`, which this calls. */
     setLook(typeId: number, look: VoxelFluidLook | null): void;
+    /**
+     * Marks where fluid falls: one entry per field cell (`width x height`, index
+     * `z * width + x`), a bitmask of `FALL_FROM_N/S/W/E` (the directions fluid
+     * falls into that cell from); 0 = none, `null` = clear all. A marked cell
+     * whose type's look has foam (the landing cell's type, or the upper cell's
+     * when the landing cell is dry) shows foam on its top and a falling sheet on
+     * each marked edge at once; a cell that stops being marked fades out over
+     * `foamFadeMs`, keeping its last mask so the sheets fade with it. Calls
+     * `sync()`. Not kept by the field: pass the masks again after changing it.
+     */
+    setFoam(falls: ArrayLike<number> | null): void;
     /** Sets the surface's fog, normally the same values given to the renderer. */
     setFog(color: THREE.ColorRepresentation, near: number, far: number): void;
     /** Sets the fixed surface light multiplier. */
@@ -84,6 +126,14 @@ export interface VoxelFluidSurfaceHandle {
  * once when anything is cut).
  */
 export declare function normaliseVoxelBands(bands: readonly VoxelFluidBand[] | null | undefined, onTooMany?: () => void): VoxelFluidBand[];
+/**
+ * Cleans a foam look: null/undefined (or a non-object) -> null; frames kept
+ * when they are non-blank strings and capped at `MAX_VOXEL_FRAMES`
+ * (`onTooMany` is called when any are cut); `color` kept when it is three
+ * finite numbers; `opacity` clamped 0..1 (default 0.7); `frameMs` at least 0
+ * (default 400). Returns a new object with every field filled.
+ */
+export declare function normaliseVoxelFoam(foam: VoxelFluidFoam | null | undefined, onTooMany?: () => void): Required<VoxelFluidFoam> | null;
 /**
  * Adds a voxel fluid surface to `renderer.scene` for `field` (see the file
  * header). Cell (x, z) covers `[x*tileSize, (x+1)*tileSize] x

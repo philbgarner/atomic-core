@@ -20,7 +20,17 @@ export declare function makeFaceMatrix(x: number, y: number, z: number, rx: numb
  * Build a PlaneGeometry with the per-instance atlas attributes (aUvRect,
  * aSurface, aAoCorners, aCellFace, aRowIndex, aTileId) and an InstancedMesh
  * using either a ShaderMaterial (atlas) or a plain material. `aTileId` is
- * taken from each rect's optional `id`.
+ * taken from each rect's optional `id`, and `aTint` (vec4: rgb 0..1 + strength
+ * 0..1, multiply tint) from the optional trailing `tints` array (4 floats per
+ * instance; zeros = untinted when omitted). Atlas meshes only.
  */
-export declare function buildInstancedMesh(matrices: THREE.Matrix4[], uvRects: UvRect[], material: THREE.Material, useAtlas: boolean, heightOffsets?: Float32Array, uvRotations?: number[], uvHeightScales?: number[], cellX?: Float32Array, cellZ?: Float32Array, aoCorners?: Float32Array, faceNormals?: Float32Array, rowIndexes?: number[], uvOffsets?: number[]): THREE.InstancedMesh;
+export declare function buildInstancedMesh(matrices: THREE.Matrix4[], uvRects: UvRect[], material: THREE.Material, useAtlas: boolean, heightOffsets?: Float32Array, uvRotations?: number[], uvHeightScales?: number[], cellX?: Float32Array, cellZ?: Float32Array, aoCorners?: Float32Array, faceNormals?: Float32Array, rowIndexes?: number[], uvOffsets?: number[], tints?: Float32Array): THREE.InstancedMesh;
+/**
+ * Parse a layer face tint into the packed `[r, g, b, strength]` (all 0..1) the
+ * `aTint` attribute holds. `colour` is a `#rrggbb` / `#rgb` string or a
+ * 0xRRGGBB number; anything malformed (or no colour) gives `[0, 0, 0, 0]`
+ * (untinted). `strength` is clamped to 0..1; a missing or non-finite value is 1.
+ * A strength of 0 also yields `[0, 0, 0, 0]`. Pure; no THREE dependency.
+ */
+export declare function packFaceTint(colour: string | number | undefined | null, strength?: number): [number, number, number, number];
 //# sourceMappingURL=atlasGeometry.d.ts.map

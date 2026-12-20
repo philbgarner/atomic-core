@@ -3330,7 +3330,9 @@
 					ceilingPanels: [],
 					floorRotation: 0,
 					wallRotation: 0,
-					ceilRotation: 0
+					ceilRotation: 0,
+					top: [],
+					topRotation: 0
 				});
 			},
 			set(x, y, spriteName, options) {
@@ -5457,6 +5459,10 @@ attribute float aRowIndex;
 // Only read when PALETTE_BANDS is defined, to swap in light-level variants.
 attribute float aTileId;
 
+// Per-instance multiply tint (1 slot): .rgb = colour 0..1, .a = strength 0..1.
+// Zero strength = untinted. buildInstancedMesh always supplies it (zeros).
+attribute vec4 aTint;
+
 // ── Uniforms ──────────────────────────────────────────────────────────────────
 // Width and height of the dungeon grid in cells. Used to normalise aCellFace.xy
 // into [0,1] UV space for the overlay lookup texture.
@@ -5504,6 +5510,7 @@ varying vec3  vViewPos;     // Eye-space position for scene point light attenuat
 varying float vRowIndex;    // Row index forwarded to fragment for per-row base override
 varying float vTileId;      // Base atlas tile ID (palette-band variant lookup)
 varying vec2  vLightUv;     // UV into the palette-band light-level texture
+varying vec4  vTint;        // Per-instance multiply tint (rgb) + strength (a)
 varying float vIsWall;      // 1 for wall/skirt faces (read the G wall level), 0 for floor/ceiling
 
 void main() {
@@ -5579,6 +5586,7 @@ void main() {
     if (dot(cameraPosition.xz - faceCentre.xz, lightN) < 0.0) lightN = -lightN;
   }
   vTileId  = aTileId;
+  vTint    = aTint;
   vLightUv = (aCellFace.xy + lightN + 0.5) / uLightGridSize;
   vIsWall  = (aCellFace.z != 0.0 || aCellFace.w != 0.0) ? 1.0 : 0.0;
 
@@ -5687,6 +5695,7 @@ varying vec3  vViewPos;     // Eye-space position for scene point light attenuat
 varying float vRowIndex;    // Row index for per-row base override lookup
 varying float vTileId;      // Base atlas tile ID (-1 = unknown)
 varying vec2  vLightUv;     // UV into uLightLevel for this face's lit cell
+varying vec4  vTint;        // Per-instance multiply tint rgb + strength (0 = none)
 varying float vIsWall;      // 1 = wall/skirt face (use G wall level), 0 = floor/ceiling
 
 #ifdef PALETTE_BANDS
@@ -5766,6 +5775,10 @@ void main() {
     color = texture2D(uAtlas, atlasUv);
     if (color.a < 0.01) discard;
   }
+
+  // Per-instance tint (layer faces): multiply the base texel's colours before
+  // overlays, lighting, AO and fog. Zero strength is an exact no-op.
+  color.rgb = mix(color.rgb, color.rgb * vTint.rgb, vTint.a);
 
   // ── 2. Surface-painter overlays (4 slots, RGBA-packed) ────────────────────
   // Each channel of the lookup texel is a tile ID (0 = no overlay for that slot).
@@ -5953,11 +5966,95 @@ void main() {
 	*/
 	function paintRotation(paint, surface) {
 		if (!paint) return 0;
-		return ((surface === "floor" ? paint.floorRotation : surface === "wall" ? paint.wallRotation : paint.ceilRotation) ?? 0) & 3;
+		return ((surface === "floor" ? paint.floorRotation : surface === "wall" ? paint.wallRotation : surface === "ceil" ? paint.ceilRotation : paint.topRotation) ?? 0) & 3;
 	}
 	/** Add two quarter-turn rotations, wrapping to 0–3: `(a + b) & 3`. */
 	function addRotation(a, b) {
 		return a + b & 3;
+	}
+	//#endregion
+	//#region src/lib/rendering/cellCaps.ts
+	/**
+	* World Y of an open cell's ceiling (and of its cap) for a raw
+	* `ceilingHeightOffset` byte. Open sky (`0`) has no ceiling; this still
+	* returns the formula's value, so check for `0` first.
+	*/
+	function ceilingTopY(ceilVal, ceilingH, offsetStep) {
+		return -(ceilVal - 128) * offsetStep + ceilingH;
+	}
+	/**
+	* Work out every cap of a level.
+	*
+	* - An open cell gets a cap at its own ceiling (`ceilingTopY`), except an
+	*   open-sky cell (`ceilVal === 0`), which gets none.
+	* - A solid cell gets a cap at the highest ceiling among its in-bounds open
+	*   N/S/W/E neighbours (an open-sky neighbour counts as `ceilingH`: its wall
+	*   still rises to the rim), or at `ceilingH` when it has no open neighbour.
+	*   From straight down this lines up with the tops of its walls.
+	* - Only cells where `hasTop(cx, cz)` is true are returned.
+	*
+	* @param width     Grid width in cells.
+	* @param height    Grid height in cells.
+	* @param solid     Row-major solid flags (`> 0` = solid), `width * height`.
+	* @param ceilOff   Row-major raw `ceilingHeightOffset` bytes, or `undefined`
+	*                  (every cell 128).
+	* @param hasTop    Whether a cell draws a cap at all.
+	* @param ceilingH  Base ceiling height (world units).
+	* @param offsetStep World units per offset step.
+	*/
+	function capCells(width, height, solid, ceilOff, hasTop, ceilingH, offsetStep) {
+		const out = {
+			solid: [],
+			open: []
+		};
+		const isSolid = (cx, cz) => (solid[cz * width + cx] ?? 0) > 0;
+		const ceilVal = (cx, cz) => ceilOff ? ceilOff[cz * width + cx] ?? 128 : 128;
+		const NEIGHBOURS = [
+			[0, -1],
+			[0, 1],
+			[-1, 0],
+			[1, 0]
+		];
+		for (let cz = 0; cz < height; cz++) for (let cx = 0; cx < width; cx++) {
+			if (!hasTop(cx, cz)) continue;
+			if (!isSolid(cx, cz)) {
+				const v = ceilVal(cx, cz);
+				if (v === 0) continue;
+				out.open.push({
+					cx,
+					cz,
+					y: ceilingTopY(v, ceilingH, offsetStep),
+					lightDx: 0,
+					lightDz: 0
+				});
+				continue;
+			}
+			let y = -Infinity;
+			let lightDx = 0;
+			let lightDz = 0;
+			for (const [dx, dz] of NEIGHBOURS) {
+				const nx = cx + dx;
+				const nz = cz + dz;
+				if (nx < 0 || nz < 0 || nx >= width || nz >= height) continue;
+				if (isSolid(nx, nz)) continue;
+				const v = ceilVal(nx, nz);
+				const ny = v === 0 ? ceilingH : ceilingTopY(v, ceilingH, offsetStep);
+				if (ny > y) {
+					y = ny;
+					lightDx = dx;
+					lightDz = dz;
+				}
+			}
+			if (y === -Infinity) y = ceilingH;
+			out.solid.push({
+				cx,
+				cz,
+				y,
+				lightDx,
+				lightDz
+			});
+		}
+		return out;
 	}
 	//#endregion
 	//#region src/lib/rendering/textureLoader.ts
@@ -7523,9 +7620,11 @@ void main() {
 	* Build a PlaneGeometry with the per-instance atlas attributes (aUvRect,
 	* aSurface, aAoCorners, aCellFace, aRowIndex, aTileId) and an InstancedMesh
 	* using either a ShaderMaterial (atlas) or a plain material. `aTileId` is
-	* taken from each rect's optional `id`.
+	* taken from each rect's optional `id`, and `aTint` (vec4: rgb 0..1 + strength
+	* 0..1, multiply tint) from the optional trailing `tints` array (4 floats per
+	* instance; zeros = untinted when omitted). Atlas meshes only.
 	*/
-	function buildInstancedMesh(matrices, uvRects, material, useAtlas, heightOffsets, uvRotations, uvHeightScales, cellX, cellZ, aoCorners, faceNormals, rowIndexes, uvOffsets) {
+	function buildInstancedMesh(matrices, uvRects, material, useAtlas, heightOffsets, uvRotations, uvHeightScales, cellX, cellZ, aoCorners, faceNormals, rowIndexes, uvOffsets, tints) {
 		const geo = new three.PlaneGeometry(1, 1);
 		if (useAtlas) {
 			const n = matrices.length;
@@ -7563,11 +7662,67 @@ void main() {
 				tileIdArr[i] = r.id ?? -1;
 			});
 			geo.setAttribute("aTileId", new three.InstancedBufferAttribute(tileIdArr, 1));
+			const tintArr = tints && tints.length >= n * 4 ? tints : new Float32Array(n * 4);
+			geo.setAttribute("aTint", new three.InstancedBufferAttribute(tintArr, 4));
 		}
 		const mesh = new three.InstancedMesh(geo, material, matrices.length);
 		matrices.forEach((m, i) => mesh.setMatrixAt(i, m));
 		mesh.instanceMatrix.needsUpdate = true;
 		return mesh;
+	}
+	/**
+	* Parse a layer face tint into the packed `[r, g, b, strength]` (all 0..1) the
+	* `aTint` attribute holds. `colour` is a `#rrggbb` / `#rgb` string or a
+	* 0xRRGGBB number; anything malformed (or no colour) gives `[0, 0, 0, 0]`
+	* (untinted). `strength` is clamped to 0..1; a missing or non-finite value is 1.
+	* A strength of 0 also yields `[0, 0, 0, 0]`. Pure; no THREE dependency.
+	*/
+	function packFaceTint(colour, strength) {
+		let n;
+		if (typeof colour === "number") {
+			if (!Number.isFinite(colour)) return [
+				0,
+				0,
+				0,
+				0
+			];
+			n = Math.floor(colour);
+			if (n < 0 || n > 16777215) return [
+				0,
+				0,
+				0,
+				0
+			];
+		} else if (typeof colour === "string") {
+			const m = /^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/.exec(colour);
+			if (!m) return [
+				0,
+				0,
+				0,
+				0
+			];
+			let h = m[1];
+			if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+			n = parseInt(h, 16);
+		} else return [
+			0,
+			0,
+			0,
+			0
+		];
+		const s = typeof strength === "number" && Number.isFinite(strength) ? Math.min(1, Math.max(0, strength)) : 1;
+		if (s === 0) return [
+			0,
+			0,
+			0,
+			0
+		];
+		return [
+			(n >> 16 & 255) / 255,
+			(n >> 8 & 255) / 255,
+			(n & 255) / 255,
+			s
+		];
 	}
 	//#endregion
 	//#region src/lib/animations/easing.ts
@@ -7984,6 +8139,7 @@ void main() {
 		const sl = options.surfaceLighting ?? {};
 		const floorLight = sl.floor ?? .85;
 		const ceilLight = sl.ceiling ?? .95;
+		const topLight = sl.top ?? 1;
 		const wallLightMin = sl.wallMin ?? .9;
 		const wallLightMax = sl.wallMax ?? 1.1;
 		const outsideLight = options.outsideLight ?? {};
@@ -8009,6 +8165,11 @@ void main() {
 		const floorId = resolveTile(options.floorTile ?? 0, resolver);
 		const ceilId = resolveTile(options.ceilTile ?? 0, resolver);
 		const wallId = resolveTile(options.wallTile ?? 0, resolver);
+		const topId = options.topTile !== void 0 ? resolveTile(options.topTile, resolver) : null;
+		const topVis = {
+			solid: options.topVisibility?.solid ?? true,
+			open: options.topVisibility?.open ?? true
+		};
 		const wallTiles = options.wallTiles;
 		const floorSkirtTiles = options.floorSkirtTiles;
 		const ceilSkirtTiles = options.ceilSkirtTiles;
@@ -8221,6 +8382,7 @@ void main() {
 		let overlayFloor = defSurf;
 		let overlayWall = defSurf;
 		let overlayCeil = defSurf;
+		let overlayTop = defSurf;
 		let overrideCeilSkirt = defSurf;
 		let overrideFloorSkirt = defSurf;
 		let overrideSkyPanels = defSurf;
@@ -8240,6 +8402,7 @@ void main() {
 			const fd = new Float32Array(n);
 			const wd = new Float32Array(n);
 			const cd = new Float32Array(n);
+			const td = new Float32Array(n);
 			const csd = new Float32Array(n);
 			const fsd = new Float32Array(n);
 			const spd = new Float32Array(n);
@@ -8264,6 +8427,7 @@ void main() {
 				write(fd, paint.floor);
 				write(wd, paint.wall);
 				write(cd, paint.ceil);
+				write(td, paint.top);
 				writeNullable(csd, paint.ceilSkirtBase);
 				writeNullable(fsd, paint.floorSkirtBase);
 				writeNullable(spd, paint.skyPanels);
@@ -8272,6 +8436,7 @@ void main() {
 			if (overlayFloor !== defSurf) overlayFloor.tex.dispose();
 			if (overlayWall !== defSurf) overlayWall.tex.dispose();
 			if (overlayCeil !== defSurf) overlayCeil.tex.dispose();
+			if (overlayTop !== defSurf) overlayTop.tex.dispose();
 			if (overrideCeilSkirt !== defSurf) overrideCeilSkirt.tex.dispose();
 			if (overrideFloorSkirt !== defSurf) overrideFloorSkirt.tex.dispose();
 			if (overrideSkyPanels !== defSurf) overrideSkyPanels.tex.dispose();
@@ -8287,6 +8452,10 @@ void main() {
 			overlayCeil = {
 				tex: makeOverlayTex(cd, width, height),
 				data: cd
+			};
+			overlayTop = {
+				tex: makeOverlayTex(td, width, height),
+				data: td
 			};
 			overrideCeilSkirt = {
 				tex: makeOverlayTex(csd, width, height),
@@ -8331,6 +8500,7 @@ void main() {
 			write(overlayFloor, paint.floor);
 			write(overlayWall, paint.wall);
 			write(overlayCeil, paint.ceil);
+			write(overlayTop, paint.top);
 			writeNullable(overrideCeilSkirt, paint.ceilSkirtBase);
 			writeNullable(overrideFloorSkirt, paint.floorSkirtBase);
 			writeNullable(overrideSkyPanels, paint.skyPanels);
@@ -8377,6 +8547,7 @@ void main() {
 			set(floorEdgeMat, overlayFloor.tex);
 			set(wallMat, overlayWall.tex);
 			set(ceilMat, overlayCeil.tex);
+			set(topMat, overlayTop.tex);
 			set(ceilEdgeMat, overrideCeilSkirt.tex);
 			set(floorWallSkirtMat, overlayWall.tex);
 			set(ceilWallSkirtMat, overlayWall.tex);
@@ -8426,6 +8597,7 @@ void main() {
 		}
 		const floorMat = packedAtlas ? makeAtlasMaterial(floorLight, skyPanelLightColor, true) : new three.MeshStandardMaterial({ color: 5592422 });
 		const ceilMat = packedAtlas ? makeAtlasMaterial(ceilLight) : new three.MeshStandardMaterial({ color: 2236979 });
+		const topMat = packedAtlas ? makeAtlasMaterial(topLight) : new three.MeshStandardMaterial({ color: 3355460 });
 		const wallMat = packedAtlas ? makeAtlasMaterial(-1) : new three.MeshStandardMaterial({ color: 7037040 });
 		const floorEdgeMat = packedAtlas ? makeAtlasMaterial(-1, skyPanelLightColor, true) : new three.MeshStandardMaterial({ color: 5592422 });
 		const ceilEdgeMat = packedAtlas ? makeAtlasMaterialDoubleSide(-1) : new three.MeshStandardMaterial({
@@ -8445,8 +8617,12 @@ void main() {
 		let ceilWallSkirtMesh = null;
 		let skyPanelMesh = null;
 		let ceilingPanelMesh = null;
+		let capSolidMesh = null;
+		let capOpenMesh = null;
 		let dungeonBuilt = false;
 		let builtRotations = /* @__PURE__ */ new Map();
+		const HAS_TOP_BIT = 256;
+		let builtTopBase = /* @__PURE__ */ new Map();
 		let rotationRebuildQueued = false;
 		let rendererDestroyed = false;
 		let floorCellMap = [];
@@ -8458,6 +8634,8 @@ void main() {
 		let ceilWallSkirtCellMap = [];
 		let skyPanelCellMap = [];
 		let ceilingPanelCellMap = [];
+		let capSolidCellMap = [];
+		let capOpenCellMap = [];
 		const meshToCellMap = /* @__PURE__ */ new Map();
 		const managedLights = /* @__PURE__ */ new Set();
 		const layerEntries = [];
@@ -8473,6 +8651,7 @@ void main() {
 			const matrices = [];
 			const uvRects = [];
 			const rotations = [];
+			const tints = [];
 			const offsets = [];
 			const heightScales = [];
 			const cellXs = [];
@@ -8500,6 +8679,7 @@ void main() {
 				const id = result.tile !== void 0 ? resolveTile(result.tile, resolver) : 0;
 				uvRects.push(getUvRect(id));
 				rotations.push(result.rotation ?? 0);
+				tints.push(...packFaceTint(result.tint, result.tintStrength));
 				heightScales.push(hs);
 				const behind = spec.target === "wall";
 				cellXs.push(behind ? faceCx - normalX : faceCx);
@@ -8566,7 +8746,7 @@ void main() {
 			}
 			if (matrices.length === 0) return null;
 			const useAtlas = spec.useAtlas ?? !!packedAtlas;
-			const mesh = buildInstancedMesh(matrices, uvRects, spec.material, useAtlas, new Float32Array(offsets), rotations, spec.target === "ceilSkirt" || spec.target === "floorSkirt" ? heightScales : void 0, new Float32Array(cellXs), new Float32Array(cellZs), aoCornerArr.length ? new Float32Array(aoCornerArr) : void 0, faceNormals.length ? new Float32Array(faceNormals) : void 0);
+			const mesh = buildInstancedMesh(matrices, uvRects, spec.material, useAtlas, new Float32Array(offsets), rotations, spec.target === "ceilSkirt" || spec.target === "floorSkirt" ? heightScales : void 0, new Float32Array(cellXs), new Float32Array(cellZs), aoCornerArr.length ? new Float32Array(aoCornerArr) : void 0, faceNormals.length ? new Float32Array(faceNormals) : void 0, void 0, void 0, new Float32Array(tints));
 			if (spec.polygonOffset !== false) {
 				spec.material.polygonOffset = true;
 				spec.material.polygonOffsetFactor = -1;
@@ -8610,9 +8790,11 @@ void main() {
 			}
 			const paintMap = game.dungeon.paintMap;
 			builtRotations = /* @__PURE__ */ new Map();
+			builtTopBase = /* @__PURE__ */ new Map();
 			for (const [key, p] of paintMap) {
-				const packed = paintRotation(p, "floor") | paintRotation(p, "wall") << 2 | paintRotation(p, "ceil") << 4;
+				const packed = paintRotation(p, "floor") | paintRotation(p, "wall") << 2 | paintRotation(p, "ceil") << 4 | paintRotation(p, "top") << 6 | (p.top?.length ? HAS_TOP_BIT : 0);
 				if (packed !== 0) builtRotations.set(key, packed);
+				if (p.top?.length) builtTopBase.set(key, p.top[0]);
 			}
 			function cellPaint(cx, cz) {
 				return paintMap.get(`${cx},${cz}`);
@@ -8626,6 +8808,8 @@ void main() {
 			ceilWallSkirtCellMap = [];
 			skyPanelCellMap = [];
 			ceilingPanelCellMap = [];
+			capSolidCellMap = [];
+			capOpenCellMap = [];
 			const floors = [];
 			const ceils = [];
 			const walls = [];
@@ -9077,6 +9261,39 @@ void main() {
 				scene.add(ceilingPanelMesh);
 				meshToCellMap.set(ceilingPanelMesh, ceilingPanelCellMap);
 			}
+			const caps = capCells(width, height, solid, ceilOffData, (x, z) => topId !== null || !!cellPaint(x, z)?.top?.length, ceilingH, offsetStep);
+			function buildCapMesh(list, cellMap, visible) {
+				if (list.length === 0) return null;
+				const mats = [];
+				const rects = [];
+				const rots = [];
+				const cxs = new Float32Array(list.length);
+				const czs = new Float32Array(list.length);
+				const normals = new Float32Array(list.length * 2);
+				list.forEach((c, i) => {
+					const p = cellPaint(c.cx, c.cz);
+					const base = p?.top?.[0];
+					const id = base !== void 0 && resolver ? resolver(base) : topId ?? 0;
+					mats.push(makeFaceMatrix((c.cx + .5) * tileSize, c.y, (c.cz + .5) * tileSize, -HALF_PI, 0, 0, tileSize, tileSize));
+					rects.push(getUvRect(id));
+					rots.push(paintRotation(p, "top"));
+					cxs[i] = c.cx;
+					czs[i] = c.cz;
+					normals[i * 2] = c.lightDx;
+					normals[i * 2 + 1] = c.lightDz;
+					cellMap.push({
+						cx: c.cx,
+						cz: c.cz
+					});
+				});
+				const mesh = buildInstancedMesh(mats, rects, topMat, !!packedAtlas, void 0, rots, void 0, cxs, czs, void 0, normals);
+				mesh.visible = visible;
+				scene.add(mesh);
+				meshToCellMap.set(mesh, cellMap);
+				return mesh;
+			}
+			capSolidMesh = buildCapMesh(caps.solid, capSolidCellMap, topVis.solid);
+			capOpenMesh = buildCapMesh(caps.open, capOpenCellMap, topVis.open);
 			rebuildOverlayTexture(width, height);
 			syncOverlayUniforms(width, height);
 			syncSkirtLookupUniforms();
@@ -9543,8 +9760,10 @@ void main() {
 				floorWallSkirtMesh,
 				ceilWallSkirtMesh,
 				skyPanelMesh,
-				ceilingPanelMesh
-			].filter((m) => m !== null);
+				ceilingPanelMesh,
+				capSolidMesh,
+				capOpenMesh
+			].filter((m) => m !== null && m.visible);
 			if (pickable.length === 0) return null;
 			const hit = raycaster.intersectObjects([
 				...pickable,
@@ -9606,7 +9825,7 @@ void main() {
 			updateOverlayCell(e.x, e.z, e);
 			if (!dungeonBuilt) return;
 			const built = builtRotations.get(`${e.x},${e.z}`) ?? 0;
-			if (!(e.floorRotation !== void 0 && (e.floorRotation & 3) !== (built & 3) || e.wallRotation !== void 0 && (e.wallRotation & 3) !== (built >> 2 & 3) || e.ceilRotation !== void 0 && (e.ceilRotation & 3) !== (built >> 4 & 3)) || rotationRebuildQueued) return;
+			if (!(e.floorRotation !== void 0 && (e.floorRotation & 3) !== (built & 3) || e.wallRotation !== void 0 && (e.wallRotation & 3) !== (built >> 2 & 3) || e.ceilRotation !== void 0 && (e.ceilRotation & 3) !== (built >> 4 & 3) || e.topRotation !== void 0 && (e.topRotation & 3) !== (built >> 6 & 3) || e.top !== void 0 && (!!e.top.length !== ((built & HAS_TOP_BIT) !== 0) || e.top.length > 0 && e.top[0] !== builtTopBase.get(`${e.x},${e.z}`))) || rotationRebuildQueued) return;
 			rotationRebuildQueued = true;
 			queueMicrotask(() => {
 				if (!rotationRebuildQueued || rendererDestroyed) return;
@@ -9650,12 +9869,14 @@ void main() {
 				floorWallSkirtMesh,
 				ceilWallSkirtMesh,
 				skyPanelMesh,
-				ceilingPanelMesh
+				ceilingPanelMesh,
+				capSolidMesh,
+				capOpenMesh
 			]) if (mesh) {
 				scene.remove(mesh);
 				mesh.geometry.dispose();
 			}
-			floorMesh = ceilMesh = wallMesh = floorEdgeMesh = ceilEdgeMesh = floorWallSkirtMesh = ceilWallSkirtMesh = skyPanelMesh = ceilingPanelMesh = null;
+			floorMesh = ceilMesh = wallMesh = floorEdgeMesh = ceilEdgeMesh = floorWallSkirtMesh = ceilWallSkirtMesh = skyPanelMesh = ceilingPanelMesh = capSolidMesh = capOpenMesh = null;
 			meshToCellMap.clear();
 			for (const entry of layerEntries) if (entry.holder.mesh) {
 				scene.remove(entry.holder.mesh);
@@ -9673,6 +9894,10 @@ void main() {
 			if (overlayCeil !== defSurf) {
 				overlayCeil.tex.dispose();
 				overlayCeil = defSurf;
+			}
+			if (overlayTop !== defSurf) {
+				overlayTop.tex.dispose();
+				overlayTop = defSurf;
 			}
 			if (overrideCeilSkirt !== defSurf) {
 				overrideCeilSkirt.tex.dispose();
@@ -9803,10 +10028,17 @@ void main() {
 			setSurfaceLighting(opts) {
 				if (opts.floor !== void 0 && floorMat instanceof three.ShaderMaterial) floorMat.uniforms["uSurfaceLight"].value = opts.floor;
 				if (opts.ceiling !== void 0 && ceilMat instanceof three.ShaderMaterial) ceilMat.uniforms["uSurfaceLight"].value = opts.ceiling;
+				if (opts.top !== void 0 && topMat instanceof three.ShaderMaterial) topMat.uniforms["uSurfaceLight"].value = opts.top;
 				if (opts.wallMin !== void 0 || opts.wallMax !== void 0) for (const mat of atlasMaterials) {
 					if (opts.wallMin !== void 0) mat.uniforms["uWallLightMin"].value = opts.wallMin;
 					if (opts.wallMax !== void 0) mat.uniforms["uWallLightMax"].value = opts.wallMax;
 				}
+			},
+			setTopVisibility(v) {
+				if (typeof v?.solid === "boolean") topVis.solid = v.solid;
+				if (typeof v?.open === "boolean") topVis.open = v.open;
+				if (capSolidMesh) capSolidMesh.visible = topVis.solid;
+				if (capOpenMesh) capOpenMesh.visible = topVis.open;
 			},
 			setOutsideLight(opts) {
 				if (opts.brightness !== void 0 && skyPanelMat instanceof three.ShaderMaterial) skyPanelMat.uniforms["uSurfaceLight"].value = opts.brightness;
@@ -9985,6 +10217,7 @@ void main() {
 				if (overlayFloor !== defSurf) overlayFloor.tex.dispose();
 				if (overlayWall !== defSurf) overlayWall.tex.dispose();
 				if (overlayCeil !== defSurf) overlayCeil.tex.dispose();
+				if (overlayTop !== defSurf) overlayTop.tex.dispose();
 				if (overrideCeilSkirt !== defSurf) overrideCeilSkirt.tex.dispose();
 				if (overrideFloorSkirt !== defSurf) overrideFloorSkirt.tex.dispose();
 				if (overrideSkyPanels !== defSurf) overrideSkyPanels.tex.dispose();
@@ -11014,7 +11247,7 @@ void main() {
 	*/
 	function exportDungeonMap(dungeon, options) {
 		return {
-			version: "1.0.28",
+			version: "1.0.29",
 			exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...options.meta !== void 0 ? { meta: options.meta } : {},
 			generatorOptions: options.generatorOptions,
@@ -12004,6 +12237,18 @@ void main() {
 	var MAX_VOXEL_BANDS = 8;
 	/** Most flow frames a band may have; more are cut off with a warning. */
 	var MAX_VOXEL_FRAMES = 8;
+	/** Default `VoxelFluidSurfaceOptions.foamFadeMs`: how long foam takes to fade once fluid stops falling. */
+	var DEFAULT_VOXEL_FOAM_FADE_MS = 600;
+	/** A falling sheet scrolls one tile height every `SHEET_SCROLL_FRAMES x` the foam's `frameMs`. */
+	var SHEET_SCROLL_FRAMES = 4;
+	/** `setFoam` mask bit: fluid falls into this cell from its north neighbour (z - 1). */
+	var FALL_FROM_N = 1;
+	/** `setFoam` mask bit: fluid falls into this cell from its south neighbour (z + 1). */
+	var FALL_FROM_S = 2;
+	/** `setFoam` mask bit: fluid falls into this cell from its west neighbour (x - 1). */
+	var FALL_FROM_W = 4;
+	/** `setFoam` mask bit: fluid falls into this cell from its east neighbour (x + 1). */
+	var FALL_FROM_E = 8;
 	/**
 	* Sorts bands by `fromLevel` (whole numbers, at least 1), forces the first to
 	* 1, keeps a valid foreground `color`, drops bands with no frames and repeated `fromLevel`s, and caps bands at
@@ -12041,14 +12286,55 @@ void main() {
 		if (cut) onTooMany?.();
 		return out;
 	}
+	/**
+	* Cleans a foam look: null/undefined (or a non-object) -> null; frames kept
+	* when they are non-blank strings and capped at `MAX_VOXEL_FRAMES`
+	* (`onTooMany` is called when any are cut); `color` kept when it is three
+	* finite numbers; `opacity` clamped 0..1 (default 0.7); `frameMs` at least 0
+	* (default 400). Returns a new object with every field filled.
+	*/
+	function normaliseVoxelFoam(foam, onTooMany) {
+		if (!foam || typeof foam !== "object") return null;
+		const frames = Array.isArray(foam.frames) ? foam.frames.filter((f) => typeof f === "string" && f.trim() !== "") : [];
+		if (frames.length > 8) onTooMany?.();
+		const c = foam.color;
+		const color = Array.isArray(c) && c.length === 3 && c.every((v) => typeof v === "number" && Number.isFinite(v)) ? [
+			c[0],
+			c[1],
+			c[2]
+		] : [
+			1,
+			1,
+			1
+		];
+		const opacity = typeof foam.opacity === "number" && Number.isFinite(foam.opacity) ? Math.max(0, Math.min(1, foam.opacity)) : .7;
+		const frameMs = typeof foam.frameMs === "number" && Number.isFinite(foam.frameMs) ? Math.max(0, foam.frameMs) : 400;
+		return {
+			frames: frames.slice(0, 8),
+			color,
+			opacity,
+			frameMs
+		};
+	}
 	var VOXEL_VERT = `
 attribute vec3 aColor;
 // Top: the shade's alpha (-1 = no shade); sides: 1.
 attribute float aShade;
 // Top: the band's foreground colour.
 attribute vec3 aFg;
-// -1 hidden, 0 textured top, 1 flat colour (sides, and tops without a texture).
+// -1 hidden, 0 textured top, 1 flat colour (sides, and tops without a texture), 2 falling sheet.
 attribute float aKind;
+// The quad's own 0..1 uv (on sheets v runs 0..height/tileSize, bottom to top).
+attribute vec2 aLocal;
+// The current foam frame's uv rect (x, y, w, h), or 0s for a flat wash.
+attribute vec4 aFoamRect;
+// Foam opacity x fade strength; 0 = no foam.
+attribute float aFoam;
+attribute vec3 aFoamColor;
+// Sheets: ms per tile of downward scroll; 0 = still.
+attribute float aScroll;
+
+uniform float uTime;
 
 varying vec2 vUv;
 varying vec3 vColor;
@@ -12057,6 +12343,11 @@ varying float vShade;
 varying float vKind;
 varying float vFogDist;
 varying vec3 vViewPos;
+varying vec2 vLocal;
+varying vec4 vFoamRect;
+varying float vFoam;
+varying vec3 vFoamColor;
+varying float vScrollOffset;
 
 void main() {
   vUv = uv;
@@ -12064,6 +12355,12 @@ void main() {
   vColor = aColor;
   vShade = aShade;
   vKind = aKind;
+  vLocal = aLocal;
+  vFoamRect = aFoamRect;
+  vFoam = aFoam;
+  vFoamColor = aFoamColor;
+  // Constant over a quad, so it is worked out here at full precision.
+  vScrollOffset = aScroll > 0.0 ? fract(uTime / aScroll) : 0.0;
   vec4 eyePos = modelViewMatrix * vec4(position, 1.0);
   vViewPos = eyePos.xyz;
   vFogDist = length(eyePos.xyz);
@@ -12090,18 +12387,52 @@ varying float vShade;
 varying float vKind;
 varying float vFogDist;
 varying vec3 vViewPos;
+varying vec2 vLocal;
+varying vec4 vFoamRect;
+varying float vFoam;
+varying vec3 vFoamColor;
+varying float vScrollOffset;
 
 void main() {
   if (vKind < -0.5) discard;
-  // Shade/background (or flat, or side) colour and its alpha.
-  vec3 color = vColor;
-  float alpha = vShade;
-  if (vKind < 0.5 && uHasAtlas > 0.5) {
-    vec4 texel = texture2D(uAtlas, vUv);
-    if (texel.a >= 0.5) {
-      // Glyph pixel: the texel tinted by the band's foreground colour, opaque.
-      color = texel.rgb * vFg;
-      alpha = 1.0;
+  vec3 color;
+  float alpha;
+  bool hasRect = vFoamRect.z > 0.0 && uHasAtlas > 0.5;
+  if (vKind > 1.5) {
+    // Falling sheet: the foam frames scrolling downward, or a flat wash.
+    color = vFoamColor;
+    alpha = vFoam;
+    if (hasRect) {
+      vec2 local = vec2(clamp(vLocal.x, 0.0, 1.0), fract(vLocal.y + vScrollOffset));
+      vec4 texel = texture2D(uAtlas, vFoamRect.xy + local * vFoamRect.zw);
+      if (texel.a < 0.5) discard;
+      color = texel.rgb * vFoamColor;
+    }
+  } else {
+    // Shade/background (or flat, or side) colour and its alpha.
+    color = vColor;
+    alpha = vShade;
+    if (vKind < 0.5 && uHasAtlas > 0.5) {
+      vec4 texel = texture2D(uAtlas, vUv);
+      if (texel.a >= 0.5) {
+        // Glyph pixel: the texel tinted by the band's foreground colour, opaque.
+        color = texel.rgb * vFg;
+        alpha = 1.0;
+      }
+    }
+    if (vFoam > 0.0) {
+      // Foam over the top: composited at alpha vFoam over the base.
+      vec3 foam = vFoamColor;
+      float f = vFoam;
+      if (hasRect) {
+        vec4 ft = texture2D(uAtlas, vFoamRect.xy + clamp(vLocal, 0.0, 1.0) * vFoamRect.zw);
+        foam = ft.rgb * vFoamColor;
+        if (ft.a < 0.5) f = 0.0;
+      }
+      float baseA = max(alpha, 0.0);
+      float a = f + baseA * (1.0 - f);
+      if (a > 0.0) color = (foam * f + color * baseA * (1.0 - f)) / a;
+      alpha = a;
     }
   }
   if (alpha <= 0.0) discard;
@@ -12151,6 +12482,7 @@ void main() {
 		const stagger = options.stagger ?? true;
 		const packed = options.packedAtlas;
 		const SOLID_INSET = tileSize * .002;
+		const SHEET_INSET = tileSize * .004;
 		const warned = /* @__PURE__ */ new Set();
 		const warnOnce = (key, msg) => {
 			if (warned.has(key)) return;
@@ -12214,12 +12546,33 @@ void main() {
 			.5
 		];
 		const FLAT_GREY = {
+			foam: null,
 			shade: null,
 			base: GREY,
 			shadeOpacity: 1,
 			frameMs: 0,
 			bands: []
 		};
+		function frameRect(name) {
+			const sprite = packed?.getByName(name);
+			if (!sprite) {
+				if (packed) warnOnce(`tile:${name}`, `createVoxelFluidSurface: atlas has no frame "${name}"; it draws flat colour.`);
+				return null;
+			}
+			return spriteToUvRect(sprite);
+		}
+		function resolveFoam(id, look) {
+			const foam = normaliseVoxelFoam(look.foam, () => console.warn(`createVoxelFluidSurface: fluid type ${id} has more than 8 foam frames; the rest are ignored.`));
+			if (!foam) return null;
+			if (foam.frames.length > 0 && !packed) warnOnce("noatlas-foam", "createVoxelFluidSurface: foam frames need options.packedAtlas; drawing a flat wash.");
+			if (foam.frames.length > 0 && packed) ensureAtlasTexture();
+			return {
+				rects: packed ? foam.frames.map(frameRect) : [],
+				color: foam.color,
+				opacity: foam.opacity,
+				frameMs: foam.frameMs
+			};
+		}
 		function resolveLook(id, look) {
 			const shade = look.shadeColor ? [
 				look.shadeColor[0],
@@ -12232,14 +12585,7 @@ void main() {
 			if (bands.length > 0 && !packed) warnOnce("noatlas", "createVoxelFluidSurface: band frames need options.packedAtlas; drawing flat colour.");
 			if (bands.length > 0 && packed) ensureAtlasTexture();
 			const resolved = bands.map((band) => {
-				const rects = band.frames.map((name) => {
-					const sprite = packed?.getByName(name);
-					if (!sprite) {
-						if (packed) warnOnce(`tile:${name}`, `createVoxelFluidSurface: atlas has no frame "${name}"; it draws flat colour.`);
-						return null;
-					}
-					return spriteToUvRect(sprite);
-				});
+				const rects = band.frames.map(frameRect);
 				const fg = band.color ? [
 					band.color[0],
 					band.color[1],
@@ -12267,6 +12613,7 @@ void main() {
 				};
 			});
 			return {
+				foam: resolveFoam(id, look),
 				shade,
 				base: shade ?? GREY,
 				shadeOpacity,
@@ -12281,13 +12628,19 @@ void main() {
 		const cells = [];
 		for (let i = 0; i < width * height; i++) if (!field.isSolid[i]) cells.push(i);
 		const cellCount = cells.length;
-		const quadCount = cellCount * 5;
+		const SHEET0 = cellCount * 5;
+		const quadCount = cellCount * 9;
 		const positions = new Float32Array(quadCount * 4 * 3);
 		const uvs = new Float32Array(quadCount * 4 * 2);
 		const colors = new Float32Array(quadCount * 4 * 3);
 		const shades = new Float32Array(quadCount * 4);
 		const fgs = new Float32Array(quadCount * 4 * 3).fill(1);
 		const kinds = new Float32Array(quadCount * 4).fill(-1);
+		const locals = new Float32Array(quadCount * 4 * 2);
+		const foamRects = new Float32Array(quadCount * 4 * 4);
+		const foams = new Float32Array(quadCount * 4);
+		const foamColors = new Float32Array(quadCount * 4 * 3).fill(1);
+		const scrolls = new Float32Array(quadCount * 4);
 		const indices = new Uint32Array(quadCount * 6);
 		for (let q = 0; q < quadCount; q++) {
 			const v = q * 4;
@@ -12336,6 +12689,16 @@ void main() {
 				0,
 				z1
 			], c * 5 * 12);
+			locals.set([
+				0,
+				1,
+				1,
+				1,
+				1,
+				0,
+				0,
+				0
+			], c * 5 * 8);
 		}
 		const geometry = new three.BufferGeometry();
 		const posAttr = new three.BufferAttribute(positions, 3);
@@ -12350,6 +12713,16 @@ void main() {
 		geometry.setAttribute("aShade", shadeAttr);
 		geometry.setAttribute("aFg", fgAttr);
 		geometry.setAttribute("aKind", kindAttr);
+		const localAttr = new three.BufferAttribute(locals, 2);
+		const foamRectAttr = new three.BufferAttribute(foamRects, 4);
+		const foamAttr = new three.BufferAttribute(foams, 1);
+		const foamColorAttr = new three.BufferAttribute(foamColors, 3);
+		const scrollAttr = new three.BufferAttribute(scrolls, 1);
+		geometry.setAttribute("aLocal", localAttr);
+		geometry.setAttribute("aFoamRect", foamRectAttr);
+		geometry.setAttribute("aFoam", foamAttr);
+		geometry.setAttribute("aFoamColor", foamColorAttr);
+		geometry.setAttribute("aScroll", scrollAttr);
 		geometry.setIndex(new three.BufferAttribute(indices, 1));
 		geometry.boundingSphere = new three.Sphere(new three.Vector3(width * tileSize / 2, 0, height * tileSize / 2), Math.hypot(width * tileSize, height * tileSize, worldUnitsPerStep * 64));
 		const fogColor = new three.Color(options.fogColor ?? 0);
@@ -12360,7 +12733,8 @@ void main() {
 			uFogColor: { value: fogColor },
 			uFogNear: { value: options.fogNear ?? tileSize * 6 },
 			uFogFar: { value: options.fogFar ?? tileSize * 16 },
-			uVoxelShade: { value: 1 }
+			uVoxelShade: { value: 1 },
+			uTime: { value: 0 }
 		};
 		const material = new three.ShaderMaterial({
 			vertexShader: VOXEL_VERT,
@@ -12420,11 +12794,187 @@ void main() {
 			return (field.floorElevation[i] + level / levelsPerStep) * worldUnitsPerStep;
 		}
 		const levels = new Int32Array(width * height);
+		const foamFadeMs = Math.max(0, options.foamFadeMs ?? 600);
+		const foamMask = new Uint8Array(cellCount);
+		const foamType = new Uint8Array(cellCount);
+		const foamTarget = new Uint8Array(cellCount);
+		const fadeFrom = new Float32Array(cellCount);
+		const fadeStart = new Float64Array(cellCount);
+		const foamFrame = new Int16Array(cellCount).fill(-1);
+		let fading = [];
+		let foamAnimated = [];
+		function foamLookOf(t) {
+			return t > 0 ? looks.get(t)?.foam ?? null : null;
+		}
+		/** The type whose foam a cell marked with `mask` uses: the landing cell's when wet, else a wet upper cell's; 0 = none foams. */
+		function pickFoamType(c, mask) {
+			const i = cells[c];
+			const wet = (k) => fluidLevel(field.mass[k], levelsPerStep) > 0;
+			if (wet(i)) return foamLookOf(field.cellType[i]) ? field.cellType[i] : 0;
+			for (const needWet of [true, false]) for (let n = 0; n < 4; n++) {
+				if (!(mask & 1 << n)) continue;
+				const u = neighbours[c * 4 + n];
+				if (u < 0 || needWet && !wet(u)) continue;
+				if (foamLookOf(field.cellType[u])) return field.cellType[u];
+			}
+			return 0;
+		}
+		function foamStrength(c, now) {
+			if (foamTarget[c]) return 1;
+			if (fadeFrom[c] <= 0 || foamFadeMs <= 0) return 0;
+			return Math.max(0, fadeFrom[c] * (1 - (now - fadeStart[c]) / foamFadeMs));
+		}
+		function foamFrameAt(c, foam, now) {
+			const n = foam.rects.length;
+			if (n <= 1 || foam.frameMs <= 0) return 0;
+			return (Math.floor(now / foam.frameMs + phase[c] * n) % n + n) % n;
+		}
+		/** Writes the foam frame rect onto a cell's top and its 4 sheets. */
+		function writeFoamRect(c, foam, frame) {
+			const rect = foam && atlasTex ? foam.rects[frame] ?? null : null;
+			const ex = texelU * .01;
+			const ey = texelV * .01;
+			const r0 = rect ? rect.x + ex : 0;
+			const r1 = rect ? rect.y + ey : 0;
+			const r2 = rect ? rect.w - 2 * ex : 0;
+			const r3 = rect ? rect.h - 2 * ey : 0;
+			for (const q of [
+				c * 5,
+				SHEET0 + c * 4,
+				SHEET0 + c * 4 + 1,
+				SHEET0 + c * 4 + 2,
+				SHEET0 + c * 4 + 3
+			]) for (let v = 0; v < 4; v++) foamRects.set([
+				r0,
+				r1,
+				r2,
+				r3
+			], (q * 4 + v) * 4);
+		}
+		/** Writes a cell's foam alpha (opacity x strength) onto its top (when shown) and its 4 sheets. */
+		function writeFoamAlpha(c, foam, strength) {
+			const a = foam ? foam.opacity * strength : 0;
+			const top = c * 5 * 4;
+			foams.fill(levels[cells[c]] > 0 ? a : 0, top, top + 4);
+			const sheet = (SHEET0 + c * 4) * 4;
+			foams.fill(a, sheet, sheet + 16);
+		}
+		/**
+		* Places (or hides) a cell's 4 falling sheets from the current levels and
+		* writes all its foam attributes. Returns whether its foam frames animate.
+		*/
+		function syncFoamCell(c, now) {
+			const i = cells[c];
+			const strength = foamStrength(c, now);
+			if (strength <= 0 && foamMask[c]) {
+				foamMask[c] = 0;
+				foamType[c] = 0;
+				fadeFrom[c] = 0;
+			}
+			if (foamTarget[c]) {
+				const t = pickFoamType(c, foamMask[c]);
+				if (t) foamType[c] = t;
+			}
+			const foam = strength > 0 ? foamLookOf(foamType[c]) : null;
+			const mask = foam ? foamMask[c] : 0;
+			const sheetQ = SHEET0 + c * 4;
+			const level = levels[i];
+			const floor = field.floorElevation[i] * worldUnitsPerStep;
+			const bottom = level > 0 ? topY(i, level) : floor;
+			const x = i % width;
+			const z = (i - x) / width;
+			const x0 = x * tileSize;
+			const x1 = x0 + tileSize;
+			const z0 = z * tileSize;
+			const z1 = z0 + tileSize;
+			const scroll = foam && foam.frameMs > 0 ? 4 * foam.frameMs : 0;
+			for (let n = 0; n < 4; n++) {
+				const q = sheetQ + n;
+				const u = neighbours[c * 4 + n];
+				let top = -Infinity;
+				if (mask & 1 << n && u >= 0) top = levels[u] > 0 ? topY(u, levels[u]) : field.floorElevation[u] * worldUnitsPerStep;
+				if (top - bottom <= 1e-6) {
+					kinds.fill(-1, q * 4, q * 4 + 4);
+					continue;
+				}
+				let ax, az, bx, bz;
+				if (n === 0) [ax, az, bx, bz] = [
+					x0,
+					z0 + SHEET_INSET,
+					x1,
+					z0 + SHEET_INSET
+				];
+				else if (n === 1) [ax, az, bx, bz] = [
+					x0,
+					z1 - SHEET_INSET,
+					x1,
+					z1 - SHEET_INSET
+				];
+				else if (n === 2) [ax, az, bx, bz] = [
+					x0 + SHEET_INSET,
+					z0,
+					x0 + SHEET_INSET,
+					z1
+				];
+				else [ax, az, bx, bz] = [
+					x1 - SHEET_INSET,
+					z0,
+					x1 - SHEET_INSET,
+					z1
+				];
+				positions.set([
+					ax,
+					top,
+					az,
+					bx,
+					top,
+					bz,
+					bx,
+					bottom,
+					bz,
+					ax,
+					bottom,
+					az
+				], q * 12);
+				const h = (top - bottom) / tileSize;
+				locals.set([
+					0,
+					h,
+					1,
+					h,
+					1,
+					0,
+					0,
+					0
+				], q * 8);
+				kinds.fill(2, q * 4, q * 4 + 4);
+				scrolls.fill(scroll, q * 4, q * 4 + 4);
+			}
+			const frame = foam ? foamFrameAt(c, foam, now) : 0;
+			foamFrame[c] = foam ? frame : -1;
+			writeFoamRect(c, foam, frame);
+			writeFoamAlpha(c, foam, strength);
+			const col = foam ? foam.color : [
+				1,
+				1,
+				1
+			];
+			for (const q of [
+				c * 5,
+				sheetQ,
+				sheetQ + 1,
+				sheetQ + 2,
+				sheetQ + 3
+			]) for (let v = 0; v < 4; v++) foamColors.set(col, (q * 4 + v) * 3);
+			return !!foam && foam.rects.length > 1 && foam.frameMs > 0;
+		}
 		function sync() {
 			for (let c = 0; c < cellCount; c++) levels[cells[c]] = fluidLevel(field.mass[cells[c]], levelsPerStep);
 			const now = clock();
 			animated = [];
+			foamAnimated = [];
 			for (let c = 0; c < cellCount; c++) {
+				if (syncFoamCell(c, now)) foamAnimated.push(c);
 				const i = cells[c];
 				const level = levels[i];
 				const quad0 = c * 5;
@@ -12526,16 +13076,44 @@ void main() {
 			}
 			ownUniforms.uAtlas.value = atlasTex;
 			ownUniforms.uHasAtlas.value = atlasTex ? 1 : 0;
+			fading = [...new Set(fading)].filter((c) => !foamTarget[c] && foamStrength(c, now) > 0);
 			posAttr.needsUpdate = true;
 			uvAttr.needsUpdate = true;
 			colorAttr.needsUpdate = true;
 			shadeAttr.needsUpdate = true;
 			fgAttr.needsUpdate = true;
 			kindAttr.needsUpdate = true;
+			localAttr.needsUpdate = true;
+			foamRectAttr.needsUpdate = true;
+			foamAttr.needsUpdate = true;
+			foamColorAttr.needsUpdate = true;
+			scrollAttr.needsUpdate = true;
+		}
+		function setFoam(falls) {
+			const now = clock();
+			for (let c = 0; c < cellCount; c++) {
+				const i = cells[c];
+				const mask = falls ? (Number(falls[i]) || 0) & 15 : 0;
+				const t = mask ? pickFoamType(c, mask) : 0;
+				if (t) {
+					foamTarget[c] = 1;
+					foamMask[c] = mask;
+					foamType[c] = t;
+					fadeFrom[c] = 1;
+					continue;
+				}
+				if (foamTarget[c]) {
+					foamTarget[c] = 0;
+					fadeFrom[c] = 1;
+					fadeStart[c] = now;
+					if (foamFadeMs > 0) fading.push(c);
+				}
+			}
+			sync();
 		}
 		mesh.onBeforeRender = () => {
-			if (animated.length === 0) return;
 			const now = clock();
+			ownUniforms.uTime.value = now;
 			let dirty = false;
 			for (const c of animated) {
 				const f = frameAt(c, now);
@@ -12549,12 +13127,47 @@ void main() {
 				kindAttr.needsUpdate = true;
 				shadeAttr.needsUpdate = true;
 			}
+			let rectDirty = false;
+			for (const c of foamAnimated) {
+				const foam = foamLookOf(foamType[c]);
+				if (!foam) continue;
+				const f = foamFrameAt(c, foam, now);
+				if (f === foamFrame[c]) continue;
+				foamFrame[c] = f;
+				writeFoamRect(c, foam, f);
+				rectDirty = true;
+			}
+			if (rectDirty) foamRectAttr.needsUpdate = true;
+			if (fading.length > 0) {
+				let ended = false;
+				for (const c of fading) {
+					const strength = foamStrength(c, now);
+					writeFoamAlpha(c, foamLookOf(foamType[c]), strength);
+					if (strength <= 0) ended = true;
+				}
+				foamAttr.needsUpdate = true;
+				if (ended) {
+					fading = fading.filter((c) => {
+						if (foamStrength(c, now) > 0) return true;
+						syncFoamCell(c, now);
+						foamAnimated = foamAnimated.filter((a) => a !== c);
+						return false;
+					});
+					kindAttr.needsUpdate = true;
+					posAttr.needsUpdate = true;
+					foamRectAttr.needsUpdate = true;
+					foamColorAttr.needsUpdate = true;
+					scrollAttr.needsUpdate = true;
+					localAttr.needsUpdate = true;
+				}
+			}
 		};
 		sync();
 		return {
 			mesh,
 			material,
 			sync,
+			setFoam,
 			setLook(typeId, look) {
 				if (typeId <= 0) return;
 				if (look) looks.set(typeId, resolveLook(typeId, look));
@@ -12585,7 +13198,12 @@ void main() {
 	exports.DEFAULT_PALETTE_LEVELS = DEFAULT_PALETTE_LEVELS;
 	exports.DEFAULT_STEP_HEIGHT = DEFAULT_STEP_HEIGHT;
 	exports.DEFAULT_VARIANT_PATTERN = DEFAULT_VARIANT_PATTERN;
+	exports.DEFAULT_VOXEL_FOAM_FADE_MS = DEFAULT_VOXEL_FOAM_FADE_MS;
 	exports.EASINGS = EASINGS;
+	exports.FALL_FROM_E = FALL_FROM_E;
+	exports.FALL_FROM_N = FALL_FROM_N;
+	exports.FALL_FROM_S = FALL_FROM_S;
+	exports.FALL_FROM_W = FALL_FROM_W;
 	exports.FLUID_VISIBLE_THRESHOLD = FLUID_VISIBLE_THRESHOLD;
 	exports.IS_BLOCKED = IS_BLOCKED;
 	exports.IS_LIGHT_PASSABLE = IS_LIGHT_PASSABLE;
@@ -12595,6 +13213,7 @@ void main() {
 	exports.MAX_VOXEL_BANDS = MAX_VOXEL_BANDS;
 	exports.MAX_VOXEL_FRAMES = MAX_VOXEL_FRAMES;
 	exports.PALETTE_CHECK_MAX_COLORS = PALETTE_CHECK_MAX_COLORS;
+	exports.SHEET_SCROLL_FRAMES = SHEET_SCROLL_FRAMES;
 	exports.THEMES = THEMES;
 	exports.THEME_KEYS = THEME_KEYS;
 	exports.attachDecorator = attachDecorator;
@@ -12605,6 +13224,8 @@ void main() {
 	exports.bandsFromFog = bandsFromFog;
 	exports.buildColliderFlags = buildColliderFlags;
 	exports.buildVariantTable = buildVariantTable;
+	exports.capCells = capCells;
+	exports.ceilingTopY = ceilingTopY;
 	exports.clampPaletteTolerance = clampPaletteTolerance;
 	exports.colliderFlagsFromSolid = colliderFlagsFromSolid;
 	exports.computeDoorProgress = computeDoorProgress;
@@ -12652,6 +13273,8 @@ void main() {
 	exports.loadTiledMap = loadTiledMap;
 	exports.makeRng = makeRng;
 	exports.normaliseVoxelBands = normaliseVoxelBands;
+	exports.normaliseVoxelFoam = normaliseVoxelFoam;
+	exports.packFaceTint = packFaceTint;
 	exports.packedAtlasResolver = packedAtlasResolver;
 	exports.parseHexColor = parseHexColor;
 	exports.parsePaletteColors = parsePaletteColors;

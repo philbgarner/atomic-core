@@ -184,15 +184,16 @@ export type DungeonHandle = {
      * Apply per-surface overlay tile names and/or texture rotations to a cell.
      * Keys in `layers` are shallow-merged into the cell's existing paint (keys
      * you omit keep their value). A cell may be painted with only a rotation
-     * (`floorRotation`, `wallRotation`, `ceilRotation`) and no tile arrays.
+     * (`floorRotation`, `wallRotation`, `ceilRotation`, `topRotation`) and no tile arrays.
      * Emits `'cell-paint'` with the keys you passed. Tile-only changes update
-     * the overlay texture in place; a changed rotation rebuilds the dungeon meshes.
+     * the overlay texture in place; a changed rotation rebuilds the dungeon meshes,
+     * as does gaining or losing `top` paint or changing its first tile.
      */
     paint(x: number, z: number, layers: SurfacePaintTarget): void;
     /**
      * Remove all paint from a cell, including any rotations. Emits
      * `'cell-paint'` with every tile array empty and every rotation 0; the
-     * renderer rebuilds the meshes if the cell had a rotation.
+     * renderer rebuilds the meshes if the cell had a rotation or `top` paint.
      */
     unpaint(x: number, z: number): void;
     /** Read-only view of the current per-cell surface paint map. Keys are "x,z" strings. */
@@ -670,6 +671,23 @@ export type SurfacePaintTarget = {
      * Changing it rebuilds the dungeon meshes, like `floorRotation`.
      */
     ceilRotation?: FaceRotation;
+    /**
+     * Tile names for this cell's top cap (a quad facing up, seen from above),
+     * up to 4, bottom first. A solid cell's cap sits on top of its walls, an
+     * open cell's on the outside of its ceiling; open-sky cells get none. A
+     * cell draws a cap only when it has `top` paint or the renderer has a
+     * `topTile` default. Changing whether a cell has `top`, its first (base)
+     * tile, or its `topRotation`, rebuilds the meshes; other stack changes only
+     * update the overlay texture. See `DungeonRendererOptions.topTile`.
+     */
+    top?: string[];
+    /**
+     * Turn this cell's top cap texture (the whole `top` stack) by quarter
+     * turns, counter-clockwise as seen from above. Values outside 0–3 are
+     * masked with `& 3`; absent = 0. Changing it rebuilds the dungeon meshes,
+     * like `floorRotation`.
+     */
+    topRotation?: FaceRotation;
 };
 type SurfacePainterCallback = (ctx: {
     dungeon: DungeonHandle;

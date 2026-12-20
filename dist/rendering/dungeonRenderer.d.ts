@@ -150,6 +150,23 @@ export type DungeonRendererOptions = {
     /** Wall tile: string name or numeric tile index. Default: 0. */
     wallTile?: string | number;
     /**
+     * Default tile for cell top caps: a quad facing up, drawn on each cell's
+     * highest surface so the level looks covered from above (on top of a solid
+     * cell's walls, on the outside of an open cell's ceiling; open-sky cells
+     * get none). String name or numeric tile index. Default: none, so only
+     * cells with `top` paint (`SurfacePaintTarget.top`) get a cap. When set,
+     * every solid and non-sky open cell gets a cap. A cell's `top` paint
+     * stacks over it (its first tile replaces the default as the base). Caps
+     * are one-sided, so they are never seen from inside the level.
+     */
+    topTile?: string | number;
+    /**
+     * Which top caps are drawn: `solid` (caps on solid cells) and `open`
+     * (caps over open cells' ceilings). Both default to `true`. Change at
+     * runtime with `setTopVisibility()`; the setting survives rebuilds.
+     */
+    topVisibility?: TopVisibility;
+    /**
      * Per-direction tile overrides for wall faces.
      * Each entry may specify a different tile and/or UV rotation (0–3 × 90°).
      * Falls back to `wallTile` for any direction not specified.
@@ -252,6 +269,7 @@ export type DungeonRendererOptions = {
      *
      * - `floor`   — flat multiplier for floor faces. Default: `0.85`.
      * - `ceiling` — flat multiplier for ceiling faces. Default: `0.95`.
+     * - `top`     — flat multiplier for top caps (`topTile` / `top` paint). Default: `1`.
      * - `wallMin` — brightness for walls whose normal is perpendicular to the
      *               camera (side walls, dot product = 0). Default: `0.9`.
      * - `wallMax` — brightness for walls whose normal is parallel to the camera
@@ -262,6 +280,7 @@ export type DungeonRendererOptions = {
     surfaceLighting?: {
         floor?: number;
         ceiling?: number;
+        top?: number;
         wallMin?: number;
         wallMax?: number;
     };
@@ -338,6 +357,16 @@ export type DungeonRendererOptions = {
      */
     effectClock?: () => number;
 };
+/**
+ * Which cell top caps are drawn (see `DungeonRendererOptions.topTile`).
+ * An omitted field keeps its current value (`true` initially).
+ */
+export type TopVisibility = {
+    /** Caps on solid cells (on top of their walls). */
+    solid?: boolean;
+    /** Caps on open cells (on the outside of their ceilings). */
+    open?: boolean;
+};
 /** Which class of dungeon geometry a layer targets. */
 export type LayerTarget = "floor" | "ceil" | "wall" | "floorSkirt" | "ceilSkirt";
 /**
@@ -348,6 +377,16 @@ export type LayerTarget = "floor" | "ceil" | "wall" | "floorSkirt" | "ceilSkirt"
 export type LayerFaceResult = {
     tile?: string | number;
     rotation?: number;
+    /**
+     * Multiply tint for this face: `#rrggbb` string or 0xRRGGBB number.
+     * Applied to the face's own texel in the atlas shader as
+     * `mix(texel, texel * tint, tintStrength)`, before overlays, lighting,
+     * AO and fog. Malformed = untinted. Per instance, so overlapping layer
+     * faces tint independently. Needs an atlas layer (`useAtlas`).
+     */
+    tint?: string | number;
+    /** Tint strength 0..1; default 1 when a tint is given, non-finite = 1. */
+    tintStrength?: number;
 } | null | false | undefined;
 export type LayerSpec = {
     /** Which geometry class to add the layer on top of. */
@@ -541,9 +580,17 @@ export type DungeonRenderer = {
     setSurfaceLighting(opts: {
         floor?: number;
         ceiling?: number;
+        top?: number;
         wallMin?: number;
         wallMax?: number;
     }): void;
+    /**
+     * Show or hide the cell top caps (see `DungeonRendererOptions.topTile`):
+     * `solid` for caps on solid cells, `open` for caps over open cells.
+     * Omitted fields keep their current value. Stored, so rebuilds keep it; no
+     * rebuild needed. Hidden caps are not pickable.
+     */
+    setTopVisibility(v: TopVisibility): void;
     /**
      * Update outside / sky-panel lighting at runtime. All fields are optional —
      * omit any field to leave its current value unchanged.

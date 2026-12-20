@@ -111,6 +111,8 @@ export interface GameEventMap {
         floorRotation?: FaceRotation;
         wallRotation?: FaceRotation;
         ceilRotation?: FaceRotation;
+        top?: string[];
+        topRotation?: FaceRotation;
     };
     /**
      * A cell's solid flag changed via `dungeon.set()`. The renderer listens to
