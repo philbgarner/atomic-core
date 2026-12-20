@@ -27,6 +27,7 @@ export type { AtlasFrameRect, AtlasFrame, TextureAtlasJson, AtlasSource, PackedS
 export { THEMES, THEME_KEYS, resolveTheme, registerTheme, getTheme } from './dungeon/themes'
 export type { ThemeDef, ThemeSelector }                               from './dungeon/themes'
 export type { DungeonRendererOptions, DungeonRenderer, CellInfo, FaceTileSpec, DirectionFaceMap, LayerTarget, LayerFaceResult, LayerSpec, LayerHandle, SpriteMap, SkyboxFaces, SkyboxOptions, CameraMode, CameraOffset, CameraTarget } from './rendering/dungeonRenderer'
+export { packFaceTint } from './rendering/atlasGeometry'
 export { loadSkybox } from './rendering/skybox'
 export type { SpriteLayer, AngleOverride, AngleKey } from './rendering/billboardSprites'
 export { registerBillboardEffect, hasBillboardEffect, BILLBOARD_EFFECT_MAX_MARGIN } from './rendering/billboardEffects'

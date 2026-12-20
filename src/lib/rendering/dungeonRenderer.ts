@@ -83,6 +83,7 @@ import {
   computeSkirtFaceAO,
   makeFaceMatrix,
   buildInstancedMesh,
+  packFaceTint,
 } from "./atlasGeometry";
 import type { DoorRecord } from "../dungeon/doors";
 import { createDoorMesh } from "./doorRenderer";
@@ -406,7 +407,20 @@ export type LayerTarget =
  * face, or a falsy value to exclude it.
  */
 export type LayerFaceResult =
-  | { tile?: string | number; rotation?: number }
+  | {
+      tile?: string | number;
+      rotation?: number;
+      /**
+       * Multiply tint for this face: `#rrggbb` string or 0xRRGGBB number.
+       * Applied to the face's own texel in the atlas shader as
+       * `mix(texel, texel * tint, tintStrength)`, before overlays, lighting,
+       * AO and fog. Malformed = untinted. Per instance, so overlapping layer
+       * faces tint independently. Needs an atlas layer (`useAtlas`).
+       */
+      tint?: string | number;
+      /** Tint strength 0..1; default 1 when a tint is given, non-finite = 1. */
+      tintStrength?: number;
+    }
   | null
   | false
   | undefined;
@@ -1508,6 +1522,7 @@ export function createDungeonRenderer(
     const matrices: THREE.Matrix4[] = [];
     const uvRects: UvRect[] = [];
     const rotations: number[] = [];
+    const tints: number[] = [];
     const offsets: number[] = [];
     const heightScales: number[] = [];
     const cellXs: number[] = [];
@@ -1549,6 +1564,7 @@ export function createDungeonRenderer(
         result.tile !== undefined ? resolveTile(result.tile, resolver) : 0;
       uvRects.push(getUvRect(id));
       rotations.push(result.rotation ?? 0);
+      tints.push(...packFaceTint(result.tint, result.tintStrength));
       heightScales.push(hs);
       // Wall faces record the solid cell behind them (like the main wall mesh),
       // so palette lighting's cell + normal lookup lands on the open cell they
@@ -1833,6 +1849,9 @@ export function createDungeonRenderer(
       new Float32Array(cellZs),
       aoCornerArr.length ? new Float32Array(aoCornerArr) : undefined,
       faceNormals.length ? new Float32Array(faceNormals) : undefined,
+      undefined,
+      undefined,
+      new Float32Array(tints),
     );
 
     if (spec.polygonOffset !== false) {

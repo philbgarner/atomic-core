@@ -145,7 +145,9 @@ export function makeFaceMatrix(
  * Build a PlaneGeometry with the per-instance atlas attributes (aUvRect,
  * aSurface, aAoCorners, aCellFace, aRowIndex, aTileId) and an InstancedMesh
  * using either a ShaderMaterial (atlas) or a plain material. `aTileId` is
- * taken from each rect's optional `id`.
+ * taken from each rect's optional `id`, and `aTint` (vec4: rgb 0..1 + strength
+ * 0..1, multiply tint) from the optional trailing `tints` array (4 floats per
+ * instance; zeros = untinted when omitted). Atlas meshes only.
  */
 export function buildInstancedMesh(
   matrices: THREE.Matrix4[],
@@ -161,6 +163,7 @@ export function buildInstancedMesh(
   faceNormals?: Float32Array,
   rowIndexes?: number[],
   uvOffsets?: number[],
+  tints?: Float32Array,
 ): THREE.InstancedMesh {
   const geo = new THREE.PlaneGeometry(1, 1);
 
@@ -234,10 +237,52 @@ export function buildInstancedMesh(
       "aTileId",
       new THREE.InstancedBufferAttribute(tileIdArr, 1),
     );
+
+    // aTint (vec4, 1 slot): .rgb = multiply tint colour, .a = strength.
+    // Zero strength (the default) leaves the texel untouched.
+    const tintArr =
+      tints && tints.length >= n * 4 ? tints : new Float32Array(n * 4);
+    geo.setAttribute(
+      "aTint",
+      new THREE.InstancedBufferAttribute(tintArr, 4),
+    );
   }
 
   const mesh = new THREE.InstancedMesh(geo, material, matrices.length);
   matrices.forEach((m, i) => mesh.setMatrixAt(i, m));
   mesh.instanceMatrix.needsUpdate = true;
   return mesh;
+}
+
+/**
+ * Parse a layer face tint into the packed `[r, g, b, strength]` (all 0..1) the
+ * `aTint` attribute holds. `colour` is a `#rrggbb` / `#rgb` string or a
+ * 0xRRGGBB number; anything malformed (or no colour) gives `[0, 0, 0, 0]`
+ * (untinted). `strength` is clamped to 0..1; a missing or non-finite value is 1.
+ * A strength of 0 also yields `[0, 0, 0, 0]`. Pure; no THREE dependency.
+ */
+export function packFaceTint(
+  colour: string | number | undefined | null,
+  strength?: number,
+): [number, number, number, number] {
+  let n: number;
+  if (typeof colour === "number") {
+    if (!Number.isFinite(colour)) return [0, 0, 0, 0];
+    n = Math.floor(colour);
+    if (n < 0 || n > 0xffffff) return [0, 0, 0, 0];
+  } else if (typeof colour === "string") {
+    const m = /^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/.exec(colour);
+    if (!m) return [0, 0, 0, 0];
+    let h = m[1]!;
+    if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+    n = parseInt(h, 16);
+  } else {
+    return [0, 0, 0, 0];
+  }
+  const s =
+    typeof strength === "number" && Number.isFinite(strength)
+      ? Math.min(1, Math.max(0, strength))
+      : 1;
+  if (s === 0) return [0, 0, 0, 0];
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, s];
 }

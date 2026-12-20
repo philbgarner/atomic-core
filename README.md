@@ -124,7 +124,7 @@ Available standalone examples:
 |---|---|
 | `basic/` | Core rendering, movement, combat events |
 | `billboard-sprites/` | `spriteMap` billboard rendering — goblin (2-layer body + weapon), skeleton (4-angle variants), slime (single tile) |
-| `layering/` | `renderer.addLayer()` instanced mesh overlays |
+| `layering/` | `renderer.addLayer()` instanced mesh overlays, with per-face `tint` / `tintStrength` |
 | `minimap/` | `attachMinimap()` canvas overlay |
 | `themes/` | Built-in dungeon theme presets |
 | `inventory/` | `showInventory()` dialog UI |

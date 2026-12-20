@@ -169,13 +169,14 @@ async function init() {
       isRoom(cx, cz) ? { tile: "brick_wall_stone.png" } : null,
   });
 
-  // Layer 2 — room overlay: alternate brick on odd-coordinate room wall faces.
+  // Layer 2 — room overlay: alternate brick on odd-coordinate room wall faces,
+  // with a per-face multiply tint (tint / tintStrength on the filter result).
   renderer.addLayer({
     target: "wall",
     material: renderer.createAtlasMaterial(),
     filter: (cx, cz, direction) =>
       isRoom(cx, cz) && isOdd(cx, cz, direction)
-        ? { tile: "brick_column.png" }
+        ? { tile: "brick_column.png", tint: "#ff5030", tintStrength: 0.7 }
         : null,
   });
 

@@ -91,6 +91,10 @@ attribute float aRowIndex;
 // Only read when PALETTE_BANDS is defined, to swap in light-level variants.
 attribute float aTileId;
 
+// Per-instance multiply tint (1 slot): .rgb = colour 0..1, .a = strength 0..1.
+// Zero strength = untinted. buildInstancedMesh always supplies it (zeros).
+attribute vec4 aTint;
+
 // ── Uniforms ──────────────────────────────────────────────────────────────────
 // Width and height of the dungeon grid in cells. Used to normalise aCellFace.xy
 // into [0,1] UV space for the overlay lookup texture.
@@ -138,6 +142,7 @@ varying vec3  vViewPos;     // Eye-space position for scene point light attenuat
 varying float vRowIndex;    // Row index forwarded to fragment for per-row base override
 varying float vTileId;      // Base atlas tile ID (palette-band variant lookup)
 varying vec2  vLightUv;     // UV into the palette-band light-level texture
+varying vec4  vTint;        // Per-instance multiply tint (rgb) + strength (a)
 varying float vIsWall;      // 1 for wall/skirt faces (read the G wall level), 0 for floor/ceiling
 
 void main() {
@@ -213,6 +218,7 @@ void main() {
     if (dot(cameraPosition.xz - faceCentre.xz, lightN) < 0.0) lightN = -lightN;
   }
   vTileId  = aTileId;
+  vTint    = aTint;
   vLightUv = (aCellFace.xy + lightN + 0.5) / uLightGridSize;
   vIsWall  = (aCellFace.z != 0.0 || aCellFace.w != 0.0) ? 1.0 : 0.0;
 
@@ -322,6 +328,7 @@ varying vec3  vViewPos;     // Eye-space position for scene point light attenuat
 varying float vRowIndex;    // Row index for per-row base override lookup
 varying float vTileId;      // Base atlas tile ID (-1 = unknown)
 varying vec2  vLightUv;     // UV into uLightLevel for this face's lit cell
+varying vec4  vTint;        // Per-instance multiply tint rgb + strength (0 = none)
 varying float vIsWall;      // 1 = wall/skirt face (use G wall level), 0 = floor/ceiling
 
 #ifdef PALETTE_BANDS
@@ -401,6 +408,10 @@ void main() {
     color = texture2D(uAtlas, atlasUv);
     if (color.a < 0.01) discard;
   }
+
+  // Per-instance tint (layer faces): multiply the base texel's colours before
+  // overlays, lighting, AO and fog. Zero strength is an exact no-op.
+  color.rgb = mix(color.rgb, color.rgb * vTint.rgb, vTint.a);
 
   // ── 2. Surface-painter overlays (4 slots, RGBA-packed) ────────────────────
   // Each channel of the lookup texel is a tile ID (0 = no overlay for that slot).
