@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>atomic-core — Normal Maps Example</title>
+        <link rel="stylesheet" href="../basic/styles.css" />
+        <style>
+            #bump-panel {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                border-top: 1px solid var(--border);
+                padding-top: 12px;
+            }
+            #bump-panel button,
+            #bump-panel label {
+                font-family: inherit;
+                font-size: 10px;
+                color: var(--text);
+            }
+            #bump-panel button {
+                background: var(--panel);
+                border: 1px solid var(--border);
+                padding: 6px;
+                cursor: pointer;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="sidebar">
+            <h1>normal maps</h1>
+            <div id="stats">
+                Turn: <span id="turn">0</span><br />
+                Pos: <span id="pos">—</span><br />
+                Bump: <span id="bumpVal">1.00</span>
+            </div>
+            <div id="bump-panel">
+                <label>Bump amount
+                    <input id="bumpAmount" type="range" min="0" max="2" step="0.05" value="1" />
+                </label>
+                <button id="toggleNormals">Normals: on</button>
+                <button id="toggleDoor">Open / close door</button>
+            </div>
+            <div id="controls">
+                WASD / Arrow keys — move<br />
+                Q / E — turn left / right<br />
+                <br />
+                Walls: bump brick (white<br />
+                bricks, black mortar).<br />
+                Floors: a carved arrow glyph;<br />
+                the row in front of the door<br />
+                is turned 90° / 270° (the<br />
+                grooves must light the same).<br />
+                North walls of room B: a<br />
+                brick decal layer. The door<br />
+                pane: check both sides.
+            </div>
+        </div>
+
+        <div id="canvas-wrap">
+            <div id="viewport"></div>
+        </div>
+
+        <script type="module">
+            import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.183.2/build/three.module.js";
+            window.THREE = THREE;
+        </script>
+        <script src="../../../dist/atomic-core.iife.js" defer></script>
+        <script src="./normal-maps.js" defer></script>
+    </body>
+</html>

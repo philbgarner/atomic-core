@@ -31,6 +31,7 @@ import {
   BASIC_ATLAS_VERT,
   BASIC_ATLAS_FRAG,
   makeBasicAtlasUniforms,
+  makeFlatNormalTex,
 } from "./basicLighting";
 import type { FaceTileSpec, DirectionFaceMap } from "./tileAtlas";
 import { resolveTile } from "./tileAtlas";
@@ -400,6 +401,30 @@ export type DungeonRendererOptions = {
    * {@link PaletteCheckOptions}).
    */
   paletteCheck?: PaletteCheckOptions | null;
+  /**
+   * Tangent-space normal atlas for bump lighting, in exactly the layout of
+   * `packedAtlas.texture` (same size, same sprite rects). Encoding:
+   * R = 128 + round(x·127), G = 128 + round(y·127), where +x is texture right
+   * and +y is texture up (the image's −y). B and A are ignored; (128,128) is
+   * flat. Every atlas-shader surface (walls, floors, ceilings, skirts, cell
+   * tops, doors, layer decals) is then shaded by a torch `bumpLightRise`
+   * above the camera: `color *= clamp(1 + dot(n, L) - dot(face, L), 0, 2)`.
+   * Absent or `null` means no normal mapping: the shaders are the same as
+   * without the option. Requires `packedAtlas`. Ignored in `'paletteBands'`
+   * mode. Swap at runtime with `setNormalAtlas()`.
+   */
+  normalAtlas?: HTMLCanvasElement | OffscreenCanvas | null;
+  /**
+   * Scales every normal's tilt for `normalAtlas`: 0 = flat (off), 1 (default)
+   * = as encoded. Clamped to ≥ 0; non-finite counts as 1. Change at runtime
+   * with `setBumpAmount()`.
+   */
+  bumpAmount?: number;
+  /**
+   * World units the bump light sits above the camera, in the camera's own up
+   * direction. Default `tileSize * 0.5`.
+   */
+  bumpLightRise?: number;
   /**
    * Clock for billboard effect stacks (`ObjectPlacement.effects`), in
    * milliseconds; exposed to effect GLSL as `$time` seconds. Read once per
@@ -818,6 +843,20 @@ export type DungeonRenderer = {
    */
   setPaletteCheck(palette: (string | number)[] | null, tolerance?: number): void;
   /**
+   * Replace the bump normal atlas (see `DungeonRendererOptions.normalAtlas`),
+   * or pass `null` to turn normal mapping off. Updates every atlas material;
+   * no geometry rebuild. A no-op without `packedAtlas`.
+   */
+  setNormalAtlas(atlas: HTMLCanvasElement | OffscreenCanvas | null): void;
+  /**
+   * Set the bump amount (see `DungeonRendererOptions.bumpAmount`): 0 = flat,
+   * 1 = as encoded. Clamped to ≥ 0; non-finite counts as 1. Takes effect on
+   * the next frame.
+   */
+  setBumpAmount(amount: number): void;
+  /** The bump amount in effect (after clamping). */
+  getBumpAmount(): number;
+  /**
    * Start a particle emitter (gas, flames, sparks, projectiles, …). Particles
    * are palette-safe square points stepped every frame, so they animate in
    * real time between turns. See {@link ParticleEmitterSpec}.
@@ -1069,6 +1108,42 @@ export function createDungeonRenderer(
     sharedAtlasTex.magFilter = THREE.NearestFilter;
     sharedAtlasTex.minFilter = THREE.NearestFilter;
     sharedAtlasTex.needsUpdate = true;
+  }
+
+  // ── Bump (normal-mapped) lighting ────────────────────────────────────────
+  // The normal texture is shared by reference with every atlas material
+  // (assigned after the uniform merge, which would clone it).
+  function makeNormalTex(src: HTMLCanvasElement | OffscreenCanvas): THREE.Texture {
+    const tex = new THREE.Texture(src as HTMLCanvasElement);
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.NearestFilter;
+    tex.colorSpace = THREE.NoColorSpace; // linear data
+    tex.needsUpdate = true;
+    return tex;
+  }
+  const sanitizeBump = (v: number): number =>
+    Number.isFinite(v) ? Math.max(0, v) : 1;
+  let normalTex: THREE.Texture | null =
+    options.normalAtlas && packedAtlas ? makeNormalTex(options.normalAtlas) : null;
+  const flatNormalTex = makeFlatNormalTex();
+  let bumpAmount = sanitizeBump(options.bumpAmount ?? 1);
+  const bumpLightRise = options.bumpLightRise ?? tileSize * 0.5;
+
+  /** Toggle the NORMAL_MAP define and push bump uniforms into one atlas material. */
+  function applyNormalsToMaterial(mat: THREE.ShaderMaterial): void {
+    const want = normalTex !== null;
+    const has = mat.defines?.["NORMAL_MAP"] !== undefined;
+    if (want !== has) {
+      const defines = { ...mat.defines };
+      if (want) defines["NORMAL_MAP"] = "";
+      else delete defines["NORMAL_MAP"];
+      mat.defines = defines;
+      mat.needsUpdate = true;
+    }
+    const u = mat.uniforms;
+    if (u["uNormalAtlas"]) u["uNormalAtlas"].value = normalTex ?? flatNormalTex;
+    if (u["uBumpAmount"]) u["uBumpAmount"].value = bumpAmount;
+    if (u["uBumpLightRise"]) u["uBumpLightRise"].value = bumpLightRise;
   }
 
   // ── Overlay / surface-painter textures ───────────────────────────────────
@@ -1455,12 +1530,14 @@ export function createDungeonRenderer(
           wallLightMax,
           ...(skyLightColor ? { skyLightColor } : {}),
           skyFromLookup,
+          bumpLightRise,
         }),
       ]),
       side: THREE.FrontSide,
     });
     atlasMaterials.push(mat);
     applyPaletteToMaterial(mat);
+    applyNormalsToMaterial(mat);
     return mat;
   }
 
@@ -4183,6 +4260,21 @@ export function createDungeonRenderer(
     setPaletteCheck(palette, tolerance) {
       setPaletteCheckImpl(palette, tolerance);
     },
+    setNormalAtlas(atlas) {
+      if (!packedAtlas) return;
+      normalTex?.dispose();
+      normalTex = atlas ? makeNormalTex(atlas) : null;
+      for (const mat of atlasMaterials) applyNormalsToMaterial(mat);
+    },
+    setBumpAmount(amount) {
+      bumpAmount = sanitizeBump(amount);
+      for (const mat of atlasMaterials) {
+        if (mat.uniforms["uBumpAmount"]) mat.uniforms["uBumpAmount"].value = bumpAmount;
+      }
+    },
+    getBumpAmount() {
+      return bumpAmount;
+    },
     validatePalette(palette) {
       renderFrame(false);
       const gl = glRenderer.getContext();
@@ -4218,6 +4310,9 @@ export function createDungeonRenderer(
       for (const handle of objectBillboardMap.values()) handle.dispose();
       for (const handle of doorMap.values()) handle.dispose();
       sharedAtlasTex?.dispose();
+      normalTex?.dispose();
+      normalTex = null;
+      flatNormalTex.dispose();
       tileUvLookupTex?.dispose();
       variantTex?.dispose();
       lightGrid.tex.dispose();
