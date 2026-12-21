@@ -5386,6 +5386,12 @@ var AtomicCore = (function(exports, three) {
 	*        - Ceiling: fixed 0.95
 	*      This is always on; there is no runtime toggle.
 	*
+	*   3. Bump lighting (only when the material defines NORMAL_MAP) — a torch
+	*      raised above the camera shades each texel by its tangent-space normal
+	*      from uNormalAtlas (scaled by uBumpAmount) relative to the flat face.
+	*      Flat texels and amount 0 are an exact no-op. Without the define the
+	*      shader is the same as before.
+	*
 	* When the material defines PALETTE_BANDS ('paletteBands' lighting mode), all
 	* of the above — plus scene lights, sky tint and smooth fog — are skipped.
 	* Every sampled tile is instead swapped for its light-level variant (see
@@ -5397,6 +5403,8 @@ var AtomicCore = (function(exports, three) {
 	*     position (1) + uv (1) + instanceMatrix/mat4 (4) = 6
 	*   Custom attributes: aUvRect(1) + aSurface(1) + aAoCorners(1) + aCellFace(1) + aRowIndex(1) + aTileId(1) = 6
 	*   Total used: 12 / 16 — 4 slots remain for future attributes.
+	*   (NORMAL_MAP adds no attributes: its tangent frame comes from the instance
+	*   matrix, passed to the fragment shader as 3 vec3 varyings.)
 	*   Each vec2/vec3/vec4 attribute occupies exactly 1 WebGL slot regardless of component count.
 	*/
 	/**
@@ -5414,6 +5422,8 @@ var AtomicCore = (function(exports, three) {
 	*   9. Pass the row index through for per-row base overrides.
 	*  10. Pass the base tile ID, the light-grid UV (the open cell the face is
 	*      lit from) and a wall flag through for 'paletteBands' lighting.
+	*  11. With NORMAL_MAP defined: the view-space tangent frame (texture +u,
+	*      texture +v, face normal) for the bump shade, turned by the UV rotation.
 	*/
 	var BASIC_ATLAS_VERT = `
 // ── Per-instance atlas UV rect ────────────────────────────────────────────────
@@ -5510,6 +5520,11 @@ varying float vTileId;      // Base atlas tile ID (palette-band variant lookup)
 varying vec2  vLightUv;     // UV into the palette-band light-level texture
 varying vec4  vTint;        // Per-instance multiply tint (rgb) + strength (a)
 varying float vIsWall;      // 1 for wall/skirt faces (read the G wall level), 0 for floor/ceiling
+#ifdef NORMAL_MAP
+varying vec3 vBumpT; // view-space texture +u axis (after the UV rotation)
+varying vec3 vBumpB; // view-space texture +v axis
+varying vec3 vBumpN; // view-space face normal (plane +Z)
+#endif
 
 void main() {
   // ── 1. Clip UV height for partial skirt panels ─────────────────────────────
@@ -5588,6 +5603,23 @@ void main() {
   vLightUv = (aCellFace.xy + lightN + 0.5) / uLightGridSize;
   vIsWall  = (aCellFace.z != 0.0 || aCellFace.w != 0.0) ? 1.0 : 0.0;
 
+  // ── 11. Bump tangent frame (NORMAL_MAP only) ───────────────────────────────
+  // Every atlas mesh is an InstancedMesh of a unit PlaneGeometry (normal +Z),
+  // and makeFaceMatrix composes rotation × scale (w, h, 1), so the matrix
+  // columns are orthogonal and non-zero. The texture axes are the plane axes
+  // turned by the same iRot that maps uv to localUv (step 3). The skirt UV
+  // clip only scales and offsets v, so it doesn't change direction.
+#ifdef NORMAL_MAP
+  mat3 mv = mat3(viewMatrix * modelMatrix * instanceMatrix);
+  vec3 pT = normalize(mv[0]);
+  vec3 pB = normalize(mv[1]);
+  vBumpN  = normalize(mv[2]);
+  if      (iRot == 1) { vBumpT =  pB; vBumpB = -pT; }
+  else if (iRot == 2) { vBumpT = -pT; vBumpB = -pB; }
+  else if (iRot == 3) { vBumpT = -pB; vBumpB =  pT; }
+  else                { vBumpT =  pT; vBumpB =  pB; }
+#endif
+
   gl_Position = projectionMatrix * eyePos;
 }
 `;
@@ -5602,6 +5634,12 @@ void main() {
 	*      (uSkirtLookup, same RGBA encoding as the surface-painter lookup).
 	*   4. Ambient occlusion   — corner-darkening via vAo × uAoIntensity.
 	*   5. Directional lighting — surface-orientation brightness via vFacingLight.
+	*   5.2 Bump               — only with NORMAL_MAP defined: a torch raised
+	*                            uBumpLightRise above the camera shades the
+	*                            texel's tangent-space normal (uNormalAtlas, scaled
+	*                            by uBumpAmount, composited through the overlays
+	*                            by their alpha) relative to the flat face.
+	*                            Flat texels and amount 0 give exactly 1.0.
 	*   5.5 Sky light tint     — multiplicative RGB tint (uSkyLightColor); white = no-op.
 	*                            Non-white only on sky-panel faces (outsideLight option).
 	*   6. Fog                 — linear blend to uFogColor over [uFogNear, uFogFar].
@@ -5696,6 +5734,24 @@ varying vec2  vLightUv;     // UV into uLightLevel for this face's lit cell
 varying vec4  vTint;        // Per-instance multiply tint rgb + strength (0 = none)
 varying float vIsWall;      // 1 = wall/skirt face (use G wall level), 0 = floor/ceiling
 
+#ifdef NORMAL_MAP
+// ── Normal-mapped bump lighting (only when NORMAL_MAP is defined) ────────────
+// uNormalAtlas:   tangent-space normals in the colour atlas's layout.
+//                 R = 128 + x·127 (texture right), G = 128 + y·127 (texture
+//                 up); 128 = exactly 0, so (128,128) is flat.
+// uBumpAmount:    scales every normal's tilt (0 = flat, 1 = as encoded).
+// uBumpLightRise: view-space height of the bump light above the camera.
+uniform sampler2D uNormalAtlas;
+uniform float     uBumpAmount;
+uniform float     uBumpLightRise;
+varying vec3 vBumpT; // view-space texture +u axis
+varying vec3 vBumpB; // view-space texture +v axis
+varying vec3 vBumpN; // view-space face normal
+// Tangent-space normal xy of the current fragment, composited like the colour.
+vec2 gBumpXY = vec2(0.0);
+vec2 decodeBump(vec2 uv) { vec2 c = texture2D(uNormalAtlas, uv).rg * 255.0; return (c - 128.0) / 127.0; }
+#endif
+
 #ifdef PALETTE_BANDS
 // Light level of the current fragment's cell; set once at the top of main().
 float gLevel = 0.0;
@@ -5724,9 +5780,9 @@ vec3 compositeOverlay(vec3 base, vec4 oc) {
 #endif
 }
 
-// Look up tile ID's UV rect from the 1D tileUvLookup, then sample the atlas
-// at vLocalUv within that rect. Used by the overlay composite passes.
-vec4 sampleOverlayTile(float id) {
+// Look up tile ID's UV rect from the 1D tileUvLookup and return the atlas UV
+// at vLocalUv within that rect (clamped half a texel inside it).
+vec2 overlayTileUv(float id) {
   // Centre-sample the 1D texture to avoid filtering artifacts on the boundary.
   vec2 luv = vec2((id + 0.5) / uTileUvCount, 0.5);
   vec4 tr  = texture2D(uTileUvLookup, luv); // (uvX, uvY, uvW, uvH)
@@ -5736,8 +5792,19 @@ vec4 sampleOverlayTile(float id) {
     tr.xy + uTexelSize * 0.5,
     tr.xy + tr.zw    - uTexelSize * 0.5
   );
-  return texture2D(uAtlas, ov);
+  return ov;
 }
+
+// Sample the atlas tile with ID id at vLocalUv. Used by the overlay passes.
+vec4 sampleOverlayTile(float id) {
+  return texture2D(uAtlas, overlayTileUv(id));
+}
+
+#ifdef NORMAL_MAP
+#define BUMP_OVERLAY(id, oc) gBumpXY = mix(gBumpXY, decodeBump(overlayTileUv(TILE_ID(id))), (oc).a)
+#else
+#define BUMP_OVERLAY(id, oc)
+#endif
 
 void main() {
 #ifdef PALETTE_BANDS
@@ -5763,15 +5830,24 @@ void main() {
   if (baseTileId > 0.5) {
     color = sampleOverlayTile(TILE_ID(baseTileId));
     if (color.a < 0.01) discard;
+#ifdef NORMAL_MAP
+    gBumpXY = decodeBump(overlayTileUv(TILE_ID(baseTileId)));
+#endif
   } else if (variantBase != vTileId) {
     color = sampleOverlayTile(variantBase);
     if (color.a < 0.01) discard;
+#ifdef NORMAL_MAP
+    gBumpXY = decodeBump(overlayTileUv(variantBase));
+#endif
   } else {
     vec2 uvMin   = vTileOrigin + uTexelSize * 0.5;
     vec2 uvMax   = vTileOrigin + vTileSize  - uTexelSize * 0.5;
     vec2 atlasUv = clamp(vAtlasUv, uvMin, uvMax);
     color = texture2D(uAtlas, atlasUv);
     if (color.a < 0.01) discard;
+#ifdef NORMAL_MAP
+    gBumpXY = decodeBump(atlasUv);
+#endif
   }
 
   // Per-instance tint (layer faces): multiply the base texel's colours before
@@ -5784,16 +5860,16 @@ void main() {
   vec4 slots = texture2D(uOverlayLookup, vOverlayUv);
 
   float id0 = floor(slots.r + 0.5);
-  if (id0 > 0.5) color.rgb = compositeOverlay(color.rgb, sampleOverlayTile(TILE_ID(id0)));
+  if (id0 > 0.5) { vec4 oc = sampleOverlayTile(TILE_ID(id0)); color.rgb = compositeOverlay(color.rgb, oc); BUMP_OVERLAY(id0, oc); }
 
   float id1 = floor(slots.g + 0.5);
-  if (id1 > 0.5) color.rgb = compositeOverlay(color.rgb, sampleOverlayTile(TILE_ID(id1)));
+  if (id1 > 0.5) { vec4 oc = sampleOverlayTile(TILE_ID(id1)); color.rgb = compositeOverlay(color.rgb, oc); BUMP_OVERLAY(id1, oc); }
 
   float id2 = floor(slots.b + 0.5);
-  if (id2 > 0.5) color.rgb = compositeOverlay(color.rgb, sampleOverlayTile(TILE_ID(id2)));
+  if (id2 > 0.5) { vec4 oc = sampleOverlayTile(TILE_ID(id2)); color.rgb = compositeOverlay(color.rgb, oc); BUMP_OVERLAY(id2, oc); }
 
   float id3 = floor(slots.a + 0.5);
-  if (id3 > 0.5) color.rgb = compositeOverlay(color.rgb, sampleOverlayTile(TILE_ID(id3)));
+  if (id3 > 0.5) { vec4 oc = sampleOverlayTile(TILE_ID(id3)); color.rgb = compositeOverlay(color.rgb, oc); BUMP_OVERLAY(id3, oc); }
 
   // ── 3. Skirt overlays (4 slots, same RGBA encoding) ───────────────────────
   // A separate lookup texture targets skirt/edge panels independently from
@@ -5801,13 +5877,13 @@ void main() {
   // onto the base surface.
   vec4 skirtSlots = texture2D(uSkirtLookup, vOverlayUv);
   float sk0 = floor(skirtSlots.r + 0.5);
-  if (sk0 > 0.5) color.rgb = compositeOverlay(color.rgb, sampleOverlayTile(TILE_ID(sk0)));
+  if (sk0 > 0.5) { vec4 oc = sampleOverlayTile(TILE_ID(sk0)); color.rgb = compositeOverlay(color.rgb, oc); BUMP_OVERLAY(sk0, oc); }
   float sk1 = floor(skirtSlots.g + 0.5);
-  if (sk1 > 0.5) color.rgb = compositeOverlay(color.rgb, sampleOverlayTile(TILE_ID(sk1)));
+  if (sk1 > 0.5) { vec4 oc = sampleOverlayTile(TILE_ID(sk1)); color.rgb = compositeOverlay(color.rgb, oc); BUMP_OVERLAY(sk1, oc); }
   float sk2 = floor(skirtSlots.b + 0.5);
-  if (sk2 > 0.5) color.rgb = compositeOverlay(color.rgb, sampleOverlayTile(TILE_ID(sk2)));
+  if (sk2 > 0.5) { vec4 oc = sampleOverlayTile(TILE_ID(sk2)); color.rgb = compositeOverlay(color.rgb, oc); BUMP_OVERLAY(sk2, oc); }
   float sk3 = floor(skirtSlots.a + 0.5);
-  if (sk3 > 0.5) color.rgb = compositeOverlay(color.rgb, sampleOverlayTile(TILE_ID(sk3)));
+  if (sk3 > 0.5) { vec4 oc = sampleOverlayTile(TILE_ID(sk3)); color.rgb = compositeOverlay(color.rgb, oc); BUMP_OVERLAY(sk3, oc); }
 
 #ifdef PALETTE_BANDS
   // ── Palette bands: no shading at all ──────────────────────────────────────
@@ -5830,6 +5906,28 @@ void main() {
   //                                * (uWallLightMax - uWallLightMin)
   //                  defaults: min=0.9 (side walls), max=1.1 (facing walls)
   color.rgb *= vFacingLight;
+
+  // ── 5.2. Bump (NORMAL_MAP only) ───────────────────────────────────────────
+  // A torch uBumpLightRise above the camera lights the tangent-space normal
+  // (scaled by uBumpAmount) relative to the flat face: the factor is
+  // 1 + dot(bumped, L) - dot(face, L), so a flat texel (or amount 0) is
+  // exactly 1.0 (skipped: GPU normalize() is approximate, so the formula
+  // alone could round a flat texel by one step). Back faces (two-sided door
+  // panes) flip both normals.
+#ifdef NORMAL_MAP
+  {
+    vec2 bxy = gBumpXY * uBumpAmount;
+    if (bxy.x != 0.0 || bxy.y != 0.0) {
+      float z0 = sqrt(max(0.0, 1.0 - dot(gBumpXY, gBumpXY)));
+      vec3 nT  = normalize(vec3(bxy, max(z0, 0.001)));
+      vec3 nV  = normalize(vBumpT * nT.x + vBumpB * nT.y + vBumpN * nT.z);
+      vec3 nF  = normalize(vBumpN);
+      if (!gl_FrontFacing) { nV = -nV; nF = -nF; }
+      vec3 L   = normalize(vec3(0.0, uBumpLightRise, 0.0) - vViewPos);
+      color.rgb *= clamp(1.0 + dot(nV, L) - dot(nF, L), 0.0, 2.0);
+    }
+  }
+#endif
 
   // ── 5.5. Sky light (additive) ─────────────────────────────────────────────
   // Adds uSkyLightColor to the surface, simulating light cast from the sky.
@@ -5915,8 +6013,28 @@ void main() {
 			uLightGridSize: { value: params.lightGridSize ?? new three.Vector2(1, 1) },
 			uVariantLookup: { value: params.variantLookup ?? defaultTex },
 			uLevelCount: { value: params.levelCount ?? 1 },
-			uLightFromViewSide: { value: params.lightFromViewSide ? 1 : 0 }
+			uLightFromViewSide: { value: params.lightFromViewSide ? 1 : 0 },
+			uNormalAtlas: { value: params.normalAtlas ?? makeFlatNormalTex() },
+			uBumpAmount: { value: params.bumpAmount ?? 1 },
+			uBumpLightRise: { value: params.bumpLightRise ?? 0 }
 		};
+	}
+	/**
+	* Returns a 1×1 flat tangent-space normal texture ([128,128,255,255], which
+	* decodes to exactly (0, 0)): the default `uNormalAtlas`.
+	*/
+	function makeFlatNormalTex() {
+		const tex = new three.DataTexture(new Uint8Array([
+			128,
+			128,
+			255,
+			255
+		]), 1, 1, three.RGBAFormat);
+		tex.magFilter = three.NearestFilter;
+		tex.minFilter = three.NearestFilter;
+		tex.colorSpace = three.NoColorSpace;
+		tex.needsUpdate = true;
+		return tex;
 	}
 	/** Returns a 1×1 transparent black DataTexture used as a no-op default. */
 	function makeSinglePixelTex() {
@@ -8266,6 +8384,34 @@ void main() {
 			sharedAtlasTex.minFilter = three.NearestFilter;
 			sharedAtlasTex.needsUpdate = true;
 		}
+		function makeNormalTex(src) {
+			const tex = new three.Texture(src);
+			tex.magFilter = three.NearestFilter;
+			tex.minFilter = three.NearestFilter;
+			tex.colorSpace = three.NoColorSpace;
+			tex.needsUpdate = true;
+			return tex;
+		}
+		const sanitizeBump = (v) => Number.isFinite(v) ? Math.max(0, v) : 1;
+		let normalTex = options.normalAtlas && packedAtlas ? makeNormalTex(options.normalAtlas) : null;
+		const flatNormalTex = makeFlatNormalTex();
+		let bumpAmount = sanitizeBump(options.bumpAmount ?? 1);
+		const bumpLightRise = options.bumpLightRise ?? tileSize * .5;
+		/** Toggle the NORMAL_MAP define and push bump uniforms into one atlas material. */
+		function applyNormalsToMaterial(mat) {
+			const want = normalTex !== null;
+			if (want !== (mat.defines?.["NORMAL_MAP"] !== void 0)) {
+				const defines = { ...mat.defines };
+				if (want) defines["NORMAL_MAP"] = "";
+				else delete defines["NORMAL_MAP"];
+				mat.defines = defines;
+				mat.needsUpdate = true;
+			}
+			const u = mat.uniforms;
+			if (u["uNormalAtlas"]) u["uNormalAtlas"].value = normalTex ?? flatNormalTex;
+			if (u["uBumpAmount"]) u["uBumpAmount"].value = bumpAmount;
+			if (u["uBumpLightRise"]) u["uBumpLightRise"].value = bumpLightRise;
+		}
 		let tileUvLookupTex = null;
 		let tileUvCount = 1;
 		if (packedAtlas) {
@@ -8575,12 +8721,14 @@ void main() {
 					wallLightMin,
 					wallLightMax,
 					...skyLightColor ? { skyLightColor } : {},
-					skyFromLookup
+					skyFromLookup,
+					bumpLightRise
 				})]),
 				side: three.FrontSide
 			});
 			atlasMaterials.push(mat);
 			applyPaletteToMaterial(mat);
+			applyNormalsToMaterial(mat);
 			return mat;
 		}
 		/**
@@ -10174,6 +10322,19 @@ void main() {
 			setPaletteCheck(palette, tolerance) {
 				setPaletteCheckImpl(palette, tolerance);
 			},
+			setNormalAtlas(atlas) {
+				if (!packedAtlas) return;
+				normalTex?.dispose();
+				normalTex = atlas ? makeNormalTex(atlas) : null;
+				for (const mat of atlasMaterials) applyNormalsToMaterial(mat);
+			},
+			setBumpAmount(amount) {
+				bumpAmount = sanitizeBump(amount);
+				for (const mat of atlasMaterials) if (mat.uniforms["uBumpAmount"]) mat.uniforms["uBumpAmount"].value = bumpAmount;
+			},
+			getBumpAmount() {
+				return bumpAmount;
+			},
 			validatePalette(palette) {
 				renderFrame(false);
 				const gl = glRenderer.getContext();
@@ -10209,6 +10370,9 @@ void main() {
 				for (const handle of objectBillboardMap.values()) handle.dispose();
 				for (const handle of doorMap.values()) handle.dispose();
 				sharedAtlasTex?.dispose();
+				normalTex?.dispose();
+				normalTex = null;
+				flatNormalTex.dispose();
 				tileUvLookupTex?.dispose();
 				variantTex?.dispose();
 				lightGrid.tex.dispose();
@@ -11245,7 +11409,7 @@ void main() {
 	*/
 	function exportDungeonMap(dungeon, options) {
 		return {
-			version: "1.0.29",
+			version: "1.0.30",
 			exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...options.meta !== void 0 ? { meta: options.meta } : {},
 			generatorOptions: options.generatorOptions,

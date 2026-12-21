@@ -350,6 +350,30 @@ export type DungeonRendererOptions = {
      */
     paletteCheck?: PaletteCheckOptions | null;
     /**
+     * Tangent-space normal atlas for bump lighting, in exactly the layout of
+     * `packedAtlas.texture` (same size, same sprite rects). Encoding:
+     * R = 128 + round(x·127), G = 128 + round(y·127), where +x is texture right
+     * and +y is texture up (the image's −y). B and A are ignored; (128,128) is
+     * flat. Every atlas-shader surface (walls, floors, ceilings, skirts, cell
+     * tops, doors, layer decals) is then shaded by a torch `bumpLightRise`
+     * above the camera: `color *= clamp(1 + dot(n, L) - dot(face, L), 0, 2)`.
+     * Absent or `null` means no normal mapping: the shaders are the same as
+     * without the option. Requires `packedAtlas`. Ignored in `'paletteBands'`
+     * mode. Swap at runtime with `setNormalAtlas()`.
+     */
+    normalAtlas?: HTMLCanvasElement | OffscreenCanvas | null;
+    /**
+     * Scales every normal's tilt for `normalAtlas`: 0 = flat (off), 1 (default)
+     * = as encoded. Clamped to ≥ 0; non-finite counts as 1. Change at runtime
+     * with `setBumpAmount()`.
+     */
+    bumpAmount?: number;
+    /**
+     * World units the bump light sits above the camera, in the camera's own up
+     * direction. Default `tileSize * 0.5`.
+     */
+    bumpLightRise?: number;
+    /**
      * Clock for billboard effect stacks (`ObjectPlacement.effects`), in
      * milliseconds; exposed to effect GLSL as `$time` seconds. Read once per
      * frame. Pass a pausable clock to freeze animated effects. Default
@@ -738,6 +762,20 @@ export type DungeonRenderer = {
      * is left unchanged). See {@link PaletteCheckOptions}.
      */
     setPaletteCheck(palette: (string | number)[] | null, tolerance?: number): void;
+    /**
+     * Replace the bump normal atlas (see `DungeonRendererOptions.normalAtlas`),
+     * or pass `null` to turn normal mapping off. Updates every atlas material;
+     * no geometry rebuild. A no-op without `packedAtlas`.
+     */
+    setNormalAtlas(atlas: HTMLCanvasElement | OffscreenCanvas | null): void;
+    /**
+     * Set the bump amount (see `DungeonRendererOptions.bumpAmount`): 0 = flat,
+     * 1 = as encoded. Clamped to ≥ 0; non-finite counts as 1. Takes effect on
+     * the next frame.
+     */
+    setBumpAmount(amount: number): void;
+    /** The bump amount in effect (after clamping). */
+    getBumpAmount(): number;
     /**
      * Start a particle emitter (gas, flames, sparks, projectiles, …). Particles
      * are palette-safe square points stepped every frame, so they animate in
