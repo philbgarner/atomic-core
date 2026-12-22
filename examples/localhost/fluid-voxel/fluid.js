@@ -13,6 +13,11 @@
 // cells water fell into; setFoam() then draws foam on their tops and a
 // falling sheet down the rim. Stop the pour and the foam fades out.
 //
+// Source pours: while the pour runs, setPours() also draws two streams
+// falling from above onto the floor beside the rim: one in the middle of the
+// source cell from 4 steps up (28 levels), one down the north edge of the cell
+// to its west from 3 steps up. They fade out with the pour.
+//
 // Controls: WASD/arrows to move, Q/E to turn, 1 pours water, 2 lava, 3 sand,
 // 4 toggles the pour over the rim, Space waits a turn.
 
@@ -95,6 +100,7 @@ let fluidSurface = null;
 let prepared = false;
 // The pour over the pit's rim: a source cell on the flat floor and a drain
 // cell at the pit's deepest point (field indices), and whether it runs.
+const WATER_ID = 1;
 let pourSource = -1;
 let pourDrain = -1;
 let pouring = true;
@@ -209,6 +215,7 @@ game.events.on("turn", () => {
     // The pour: just outside the pit's north rim, draining at the middle.
     pourSource = (pitCenter.z - pitRadius - 1) * width + pitCenter.x;
     pourDrain = pitCenter.z * width + pitCenter.x;
+    syncPours();
 
     // Dim the renderer's ambient light and hang a point light over the pit
     // so the surface's lighting falloff is visible.
@@ -287,8 +294,22 @@ game.events.on("turn", ({ turn }) => {
     stepFluid(f, FLUID_DT_PER_TURN);
     // setFoam syncs the surface too.
     fluidSurface.setFoam(fallMask(f, before, beforeType, 7));
+    syncPours();
   }
 });
+
+// Two source streams beside the rim while the pour runs (setPours syncs too).
+function syncPours() {
+  if (!fluidSurface || pourSource < 0) return;
+  if (!pouring) {
+    fluidSurface.setPours(null);
+    return;
+  }
+  fluidSurface.setPours([
+    { cell: pourSource, type: WATER_ID, height: 28 },
+    { cell: pourSource - 1, type: WATER_ID, height: 21, edge: FALL_FROM_N },
+  ]);
+}
 
 // ---------------------------------------------------------------------------
 // Where water fell this step, as setFoam's per-cell FALL_FROM_* bitmask. A
@@ -445,6 +466,7 @@ function updateStats() {
 function setPouring(on) {
   pouring = on;
   pourEl.checked = on;
+  syncPours();
   addLog(on ? "Pouring over the rim" : "Pour stopped", "turn");
 }
 pourEl.addEventListener("change", () => setPouring(pourEl.checked));

@@ -37,6 +37,15 @@
 //   `SHEET_SCROLL_FRAMES x frameMs`. When a cell stops being marked, its foam
 //   and sheets fade out linearly over `foamFadeMs` on `clock`. Foam is on or
 //   off per cell; the fade is the only partial strength.
+// - Source pours (`setPours()`): a stream of fluid falling inside one cell,
+//   from a given height (in fluid levels above the cell's floor) down to the
+//   cell's drawn top (or floor when dry), e.g. a water source on a ceiling.
+//   Drawn with the type's foam look like a falling sheet (same scrolling,
+//   fade, light and fog): two crossed quads `VOXEL_POUR_WIDTH x tileSize` wide
+//   in the middle of the cell, or one against an edge (`edge`, a `FALL_FROM_*`
+//   bit), with foam on the cell's top. A type without a foam look draws none.
+//   A cell no longer listed fades out over `foamFadeMs`, on its own fade,
+//   independent of the cell's `setFoam` mark.
 //
 // The band and frame are picked on the CPU and written into a per-vertex
 // `uv` attribute, so the shader has no per-type uniforms and no limit beyond
@@ -68,6 +77,19 @@ export const FALL_FROM_S = 2;
 export const FALL_FROM_W = 4;
 /** `setFoam` mask bit: fluid falls into this cell from its east neighbour (x + 1). */
 export const FALL_FROM_E = 8;
+/** Width of a source pour's stream, as a fraction of `tileSize`. */
+export const VOXEL_POUR_WIDTH = 0.3;
+/** A stream of fluid falling inside one cell (see `VoxelFluidSurfaceHandle.setPours`). */
+export interface VoxelPour {
+  /** Field cell index, `z * width + x`. */
+  cell: number;
+  /** Core fluid type id whose foam look the stream uses. */
+  type: number;
+  /** Where the stream starts, in fluid levels above the cell's `floorElevation`. */
+  height: number;
+  /** One `FALL_FROM_*` bit: the stream runs down that edge of the cell. 0 or absent = the middle. */
+  edge?: number;
+}
 
 /** How a fluid type's foam looks where it falls (see `VoxelFluidSurfaceHandle.setFoam`). */
 export interface VoxelFluidFoam {
@@ -167,6 +189,15 @@ export interface VoxelFluidSurfaceHandle {
    * `sync()`. Not kept by the field: pass the masks again after changing it.
    */
   setFoam(falls: ArrayLike<number> | null): void;
+  /**
+   * Draws a stream from each pour's height down to the cell's fluid top (its
+   * floor when dry), with foam on that top. A type without a foam look draws
+   * nothing. Entries off the grid, on a solid cell or without a finite height
+   * above 0 are ignored; of two on one cell the taller wins. A cell no longer
+   * listed fades over `foamFadeMs`; `null` = none. Calls `sync()`. `setFoam`
+   * is independent of it.
+   */
+  setPours(pours: readonly VoxelPour[] | null): void;
   /** Sets the surface's fog, normally the same values given to the renderer. */
   setFog(color: THREE.ColorRepresentation, near: number, far: number): void;
   /** Sets the fixed surface light multiplier. */
@@ -548,12 +579,17 @@ export function createVoxelFluidSurface(
 
   // ── Geometry: per open cell, 1 top quad + 4 side quads (N, S, W, E) at
   // quad c*5, then (after every cell's top and sides, so translucent sheets
-  // draw last) 4 falling-sheet quads (N, S, W, E) at quad SHEET0 + c*4. ──
+  // draw last) 4 falling-sheet quads (N, S, W, E) at quad SHEET0 + c*4, then
+  // 2 source-pour quads at quad POUR0 + c*2. ──
   const cells: number[] = [];
   for (let i = 0; i < width * height; i++) if (!field.isSolid[i]) cells.push(i);
   const cellCount = cells.length;
+  // Open cell slot per field cell, or -1 for solid.
+  const slot = new Int32Array(width * height).fill(-1);
+  for (let c = 0; c < cellCount; c++) slot[cells[c]!] = c;
   const SHEET0 = cellCount * 5;
-  const quadCount = cellCount * 9;
+  const POUR0 = cellCount * 9;
+  const quadCount = cellCount * 11;
   const positions = new Float32Array(quadCount * 4 * 3);
   const uvs = new Float32Array(quadCount * 4 * 2);
   const colors = new Float32Array(quadCount * 4 * 3);
@@ -714,7 +750,17 @@ export function createVoxelFluidSurface(
   const fadeFrom = new Float32Array(cellCount);
   const fadeStart = new Float64Array(cellCount);
   const foamFrame = new Int16Array(cellCount).fill(-1);
-  // Cells fading out, and cells whose foam frames animate.
+  // Source pours (setPours), with their own fade: 1 = listed in the last
+  // setPours; the type, height (levels above the floor) and edge bit it shows
+  // (kept while it fades); the fade's start strength and time; the shown frame.
+  const pourTarget = new Uint8Array(cellCount);
+  const pourType = new Uint8Array(cellCount);
+  const pourHeight = new Float32Array(cellCount);
+  const pourEdge = new Uint8Array(cellCount);
+  const pourFadeFrom = new Float32Array(cellCount);
+  const pourFadeStart = new Float64Array(cellCount);
+  const pourFrame = new Int16Array(cellCount).fill(-1);
+  // Cells fading out (cliff foam or pour), and cells whose foam frames animate.
   let fading: number[] = [];
   let foamAnimated: number[] = [];
 
@@ -744,6 +790,17 @@ export function createVoxelFluidSurface(
     return Math.max(0, fadeFrom[c]! * (1 - (now - fadeStart[c]!) / foamFadeMs));
   }
 
+  function pourStrength(c: number, now: number): number {
+    if (pourTarget[c]) return 1;
+    if (pourFadeFrom[c]! <= 0 || foamFadeMs <= 0) return 0;
+    return Math.max(0, pourFadeFrom[c]! * (1 - (now - pourFadeStart[c]!) / foamFadeMs));
+  }
+
+  /** Is either of the cell's fades (cliff foam, pour) still running? */
+  function isFading(c: number, now: number): boolean {
+    return (!foamTarget[c] && foamStrength(c, now) > 0) || (!pourTarget[c] && pourStrength(c, now) > 0);
+  }
+
   function foamFrameAt(c: number, foam: ResolvedFoam, now: number): number {
     const n = foam.rects.length;
     if (n <= 1 || foam.frameMs <= 0) return 0;
@@ -751,8 +808,8 @@ export function createVoxelFluidSurface(
     return ((f % n) + n) % n;
   }
 
-  /** Writes the foam frame rect onto a cell's top and its 4 sheets. */
-  function writeFoamRect(c: number, foam: ResolvedFoam | null, frame: number): void {
+  /** Writes one quad's foam frame rect, alpha and colour (`foam` null = none: alpha 0, white). */
+  function paintQuad(q: number, foam: ResolvedFoam | null, frame: number, alpha: number): void {
     const rect = foam && atlasTex ? (foam.rects[frame] ?? null) : null;
     const ex = texelU * 0.01;
     const ey = texelV * 0.01;
@@ -760,23 +817,44 @@ export function createVoxelFluidSurface(
     const r1 = rect ? rect.y + ey : 0;
     const r2 = rect ? rect.w - 2 * ex : 0;
     const r3 = rect ? rect.h - 2 * ey : 0;
-    for (const q of [c * 5, SHEET0 + c * 4, SHEET0 + c * 4 + 1, SHEET0 + c * 4 + 2, SHEET0 + c * 4 + 3]) {
-      for (let v = 0; v < 4; v++) foamRects.set([r0, r1, r2, r3], (q * 4 + v) * 4);
+    const col = foam ? foam.color : [1, 1, 1];
+    for (let v = 0; v < 4; v++) {
+      foamRects.set([r0, r1, r2, r3], (q * 4 + v) * 4);
+      foamColors.set(col, (q * 4 + v) * 3);
     }
-  }
-
-  /** Writes a cell's foam alpha (opacity x strength) onto its top (when shown) and its 4 sheets. */
-  function writeFoamAlpha(c: number, foam: ResolvedFoam | null, strength: number): void {
-    const a = foam ? foam.opacity * strength : 0;
-    const top = c * 5 * 4;
-    foams.fill(levels[cells[c]!]! > 0 ? a : 0, top, top + 4);
-    const sheet = (SHEET0 + c * 4) * 4;
-    foams.fill(a, sheet, sheet + 16);
+    foams.fill(foam ? alpha : 0, q * 4, q * 4 + 4);
   }
 
   /**
-   * Places (or hides) a cell's 4 falling sheets from the current levels and
-   * writes all its foam attributes. Returns whether its foam frames animate.
+   * Writes a cell's foam attributes (current frame, opacity x strength,
+   * colour): its 4 sheets from the cliff foam, its 2 pour quads from the pour,
+   * and its top (when shown) from whichever of the two is more opaque.
+   */
+  function paintFoam(c: number, now: number): void {
+    const e = foamStrength(c, now);
+    const p = pourStrength(c, now);
+    const edge = e > 0 ? foamLookOf(foamType[c]!) : null;
+    const pour = p > 0 ? foamLookOf(pourType[c]!) : null;
+    const ef = edge ? foamFrameAt(c, edge, now) : 0;
+    const pf = pour ? foamFrameAt(c, pour, now) : 0;
+    foamFrame[c] = edge ? ef : -1;
+    pourFrame[c] = pour ? pf : -1;
+    const ea = edge ? edge.opacity * e : 0;
+    const pa = pour ? pour.opacity * p : 0;
+    const sheetQ = SHEET0 + c * 4;
+    for (let n = 0; n < 4; n++) paintQuad(sheetQ + n, edge, ef, ea);
+    const pourQ = POUR0 + c * 2;
+    paintQuad(pourQ, pour, pf, pa);
+    paintQuad(pourQ + 1, pour, pf, pa);
+    const usePour = pa > ea;
+    const topAlpha = levels[cells[c]!]! > 0 ? Math.max(ea, pa) : 0;
+    paintQuad(c * 5, usePour ? pour : edge, usePour ? pf : ef, topAlpha);
+  }
+
+  /**
+   * Places (or hides) a cell's 4 falling sheets and 2 pour quads from the
+   * current levels and writes all its foam attributes. Returns whether its
+   * foam frames animate.
    */
   function syncFoamCell(c: number, now: number): boolean {
     const i = cells[c]!;
@@ -827,15 +905,52 @@ export function createVoxelFluidSurface(
       kinds.fill(2, q * 4, q * 4 + 4);
       scrolls.fill(scroll, q * 4, q * 4 + 4);
     }
-    const frame = foam ? foamFrameAt(c, foam, now) : 0;
-    foamFrame[c] = foam ? frame : -1;
-    writeFoamRect(c, foam, frame);
-    writeFoamAlpha(c, foam, strength);
-    const col = foam ? foam.color : [1, 1, 1];
-    for (const q of [c * 5, sheetQ, sheetQ + 1, sheetQ + 2, sheetQ + 3]) {
-      for (let v = 0; v < 4; v++) foamColors.set(col, (q * 4 + v) * 3);
+    // The source pour: a finished fade is forgotten, then its quads are placed.
+    const ps = pourStrength(c, now);
+    if (!pourTarget[c] && ps <= 0 && pourFadeFrom[c]! > 0) {
+      pourType[c] = 0;
+      pourHeight[c] = 0;
+      pourEdge[c] = 0;
+      pourFadeFrom[c] = 0;
     }
-    return !!foam && foam.rects.length > 1 && foam.frameMs > 0;
+    const pour = ps > 0 ? foamLookOf(pourType[c]!) : null;
+    const pourQ = POUR0 + c * 2;
+    const pourTop = floor + (pourHeight[c]! / levelsPerStep) * worldUnitsPerStep;
+    if (!pour || pourTop - bottom <= 1e-6) {
+      kinds.fill(-1, pourQ * 4, pourQ * 4 + 8);
+    } else {
+      const w = VOXEL_POUR_WIDTH * tileSize;
+      const cx = x0 + tileSize / 2;
+      const cz = z0 + tileSize / 2;
+      const edgeBit = pourEdge[c]!;
+      const spans: [number, number, number, number][] =
+        edgeBit === FALL_FROM_N ? [[cx - w / 2, z0 + SHEET_INSET, cx + w / 2, z0 + SHEET_INSET]]
+        : edgeBit === FALL_FROM_S ? [[cx - w / 2, z1 - SHEET_INSET, cx + w / 2, z1 - SHEET_INSET]]
+        : edgeBit === FALL_FROM_W ? [[x0 + SHEET_INSET, cz - w / 2, x0 + SHEET_INSET, cz + w / 2]]
+        : edgeBit === FALL_FROM_E ? [[x1 - SHEET_INSET, cz - w / 2, x1 - SHEET_INSET, cz + w / 2]]
+        : [[cx - w / 2, cz, cx + w / 2, cz], [cx, cz - w / 2, cx, cz + w / 2]];
+      const u0 = 0.5 - VOXEL_POUR_WIDTH / 2;
+      const u1 = 0.5 + VOXEL_POUR_WIDTH / 2;
+      const h = (pourTop - bottom) / tileSize;
+      const pourScroll = pour.frameMs > 0 ? SHEET_SCROLL_FRAMES * pour.frameMs : 0;
+      for (let k = 0; k < 2; k++) {
+        const q = pourQ + k;
+        const span = spans[k];
+        if (!span) {
+          kinds.fill(-1, q * 4, q * 4 + 4);
+          continue;
+        }
+        const [ax, az, bx, bz] = span;
+        positions.set([ax, pourTop, az, bx, pourTop, bz, bx, bottom, bz, ax, bottom, az], q * 12);
+        // A crop of the sheet's local uvs, so texels keep the cliff sheet's size.
+        locals.set([u0, h, u1, h, u1, 0, u0, 0], q * 8);
+        kinds.fill(2, q * 4, q * 4 + 4);
+        scrolls.fill(pourScroll, q * 4, q * 4 + 4);
+      }
+    }
+    paintFoam(c, now);
+    const animates = (f: ResolvedFoam | null) => !!f && f.rects.length > 1 && f.frameMs > 0;
+    return animates(foam) || animates(pour);
   }
 
   function sync(): void {
@@ -913,7 +1028,7 @@ export function createVoxelFluidSurface(
     }
     ownUniforms.uAtlas.value = atlasTex;
     ownUniforms.uHasAtlas.value = atlasTex ? 1 : 0;
-    fading = [...new Set(fading)].filter((c) => !foamTarget[c] && foamStrength(c, now) > 0);
+    fading = [...new Set(fading)].filter((c) => isFading(c, now));
     posAttr.needsUpdate = true;
     uvAttr.needsUpdate = true;
     colorAttr.needsUpdate = true;
@@ -951,6 +1066,45 @@ export function createVoxelFluidSurface(
     sync();
   }
 
+  function setPours(pours: readonly VoxelPour[] | null): void {
+    const now = clock();
+    const wantHeight = new Float32Array(cellCount);
+    const wantType = new Uint8Array(cellCount);
+    const wantEdge = new Uint8Array(cellCount);
+    for (const p of pours ?? []) {
+      if (!p || typeof p !== "object") continue;
+      const { cell, type, height: h } = p;
+      if (!Number.isInteger(cell) || cell < 0 || cell >= width * height) continue;
+      const c = slot[cell]!;
+      if (c < 0) continue;
+      if (typeof h !== "number" || !Number.isFinite(h) || h <= 0) continue;
+      if (!Number.isInteger(type) || type <= 0 || type > 255 || !foamLookOf(type)) continue;
+      if (h <= wantHeight[c]!) continue; // the taller of two on one cell
+      const e = Number(p.edge) || 0;
+      wantHeight[c] = h;
+      wantType[c] = type;
+      wantEdge[c] = e === FALL_FROM_N || e === FALL_FROM_S || e === FALL_FROM_W || e === FALL_FROM_E ? e : 0;
+    }
+    for (let c = 0; c < cellCount; c++) {
+      if (wantHeight[c]! > 0) {
+        pourTarget[c] = 1;
+        pourType[c] = wantType[c]!;
+        pourHeight[c] = wantHeight[c]!;
+        pourEdge[c] = wantEdge[c]!;
+        pourFadeFrom[c] = 1;
+        continue;
+      }
+      if (pourTarget[c]) {
+        // Was listed: fade from full strength, keeping its type, height and edge.
+        pourTarget[c] = 0;
+        pourFadeFrom[c] = 1;
+        pourFadeStart[c] = now;
+        if (foamFadeMs > 0) fading.push(c);
+      }
+    }
+    sync();
+  }
+
   // Flow and foam frames: swap a cell's uvs only when its frame index
   // changes; fading foam rewrites its alpha each frame until it reaches 0.
   mesh.onBeforeRender = () => {
@@ -969,40 +1123,44 @@ export function createVoxelFluidSurface(
       kindAttr.needsUpdate = true;
       shadeAttr.needsUpdate = true;
     }
-    let rectDirty = false;
+    let foamDirty = false;
     for (const c of foamAnimated) {
-      const foam = foamLookOf(foamType[c]!);
-      if (!foam) continue;
-      const f = foamFrameAt(c, foam, now);
-      if (f === foamFrame[c]) continue;
-      foamFrame[c] = f;
-      writeFoamRect(c, foam, f);
-      rectDirty = true;
+      const edge = foamStrength(c, now) > 0 ? foamLookOf(foamType[c]!) : null;
+      const pour = pourStrength(c, now) > 0 ? foamLookOf(pourType[c]!) : null;
+      const ef = edge ? foamFrameAt(c, edge, now) : -1;
+      const pf = pour ? foamFrameAt(c, pour, now) : -1;
+      if (ef === foamFrame[c] && pf === pourFrame[c]) continue;
+      paintFoam(c, now);
+      foamDirty = true;
     }
-    if (rectDirty) foamRectAttr.needsUpdate = true;
     if (fading.length > 0) {
       let ended = false;
+      const kept: number[] = [];
       for (const c of fading) {
-        const strength = foamStrength(c, now);
-        writeFoamAlpha(c, foamLookOf(foamType[c]!), strength);
-        if (strength <= 0) ended = true;
+        const edgeDone = !foamTarget[c] && fadeFrom[c]! > 0 && foamStrength(c, now) <= 0;
+        const pourDone = !pourTarget[c] && pourFadeFrom[c]! > 0 && pourStrength(c, now) <= 0;
+        if (edgeDone || pourDone) {
+          // Hide the finished sheets or pour (syncFoamCell forgets them).
+          ended = true;
+          if (!syncFoamCell(c, now)) foamAnimated = foamAnimated.filter((a) => a !== c);
+        } else {
+          paintFoam(c, now);
+        }
+        if (isFading(c, now)) kept.push(c);
       }
-      foamAttr.needsUpdate = true;
+      fading = kept;
+      foamDirty = true;
       if (ended) {
-        // Hide the finished sheets (syncFoamCell forgets their masks).
-        fading = fading.filter((c) => {
-          if (foamStrength(c, now) > 0) return true;
-          syncFoamCell(c, now);
-          foamAnimated = foamAnimated.filter((a) => a !== c);
-          return false;
-        });
         kindAttr.needsUpdate = true;
         posAttr.needsUpdate = true;
-        foamRectAttr.needsUpdate = true;
-        foamColorAttr.needsUpdate = true;
         scrollAttr.needsUpdate = true;
         localAttr.needsUpdate = true;
       }
+    }
+    if (foamDirty) {
+      foamRectAttr.needsUpdate = true;
+      foamAttr.needsUpdate = true;
+      foamColorAttr.needsUpdate = true;
     }
   };
 
@@ -1013,6 +1171,7 @@ export function createVoxelFluidSurface(
     material,
     sync,
     setFoam,
+    setPours,
     setLook(typeId, look) {
       if (typeId <= 0) return;
       if (look) looks.set(typeId, resolveLook(typeId, look));
