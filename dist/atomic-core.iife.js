@@ -11409,7 +11409,7 @@ void main() {
 	*/
 	function exportDungeonMap(dungeon, options) {
 		return {
-			version: "1.0.30",
+			version: "1.0.31",
 			exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...options.meta !== void 0 ? { meta: options.meta } : {},
 			generatorOptions: options.generatorOptions,
@@ -12411,6 +12411,8 @@ void main() {
 	var FALL_FROM_W = 4;
 	/** `setFoam` mask bit: fluid falls into this cell from its east neighbour (x + 1). */
 	var FALL_FROM_E = 8;
+	/** Width of a source pour's stream, as a fraction of `tileSize`. */
+	var VOXEL_POUR_WIDTH = .3;
 	/**
 	* Sorts bands by `fromLevel` (whole numbers, at least 1), forces the first to
 	* 1, keeps a valid foreground `color`, drops bands with no frames and repeated `fromLevel`s, and caps bands at
@@ -12790,8 +12792,11 @@ void main() {
 		const cells = [];
 		for (let i = 0; i < width * height; i++) if (!field.isSolid[i]) cells.push(i);
 		const cellCount = cells.length;
+		const slot = new Int32Array(width * height).fill(-1);
+		for (let c = 0; c < cellCount; c++) slot[cells[c]] = c;
 		const SHEET0 = cellCount * 5;
-		const quadCount = cellCount * 9;
+		const POUR0 = cellCount * 9;
+		const quadCount = cellCount * 11;
 		const positions = new Float32Array(quadCount * 4 * 3);
 		const uvs = new Float32Array(quadCount * 4 * 2);
 		const colors = new Float32Array(quadCount * 4 * 3);
@@ -12963,6 +12968,13 @@ void main() {
 		const fadeFrom = new Float32Array(cellCount);
 		const fadeStart = new Float64Array(cellCount);
 		const foamFrame = new Int16Array(cellCount).fill(-1);
+		const pourTarget = new Uint8Array(cellCount);
+		const pourType = new Uint8Array(cellCount);
+		const pourHeight = new Float32Array(cellCount);
+		const pourEdge = new Uint8Array(cellCount);
+		const pourFadeFrom = new Float32Array(cellCount);
+		const pourFadeStart = new Float64Array(cellCount);
+		const pourFrame = new Int16Array(cellCount).fill(-1);
 		let fading = [];
 		let foamAnimated = [];
 		function foamLookOf(t) {
@@ -12986,13 +12998,22 @@ void main() {
 			if (fadeFrom[c] <= 0 || foamFadeMs <= 0) return 0;
 			return Math.max(0, fadeFrom[c] * (1 - (now - fadeStart[c]) / foamFadeMs));
 		}
+		function pourStrength(c, now) {
+			if (pourTarget[c]) return 1;
+			if (pourFadeFrom[c] <= 0 || foamFadeMs <= 0) return 0;
+			return Math.max(0, pourFadeFrom[c] * (1 - (now - pourFadeStart[c]) / foamFadeMs));
+		}
+		/** Is either of the cell's fades (cliff foam, pour) still running? */
+		function isFading(c, now) {
+			return !foamTarget[c] && foamStrength(c, now) > 0 || !pourTarget[c] && pourStrength(c, now) > 0;
+		}
 		function foamFrameAt(c, foam, now) {
 			const n = foam.rects.length;
 			if (n <= 1 || foam.frameMs <= 0) return 0;
 			return (Math.floor(now / foam.frameMs + phase[c] * n) % n + n) % n;
 		}
-		/** Writes the foam frame rect onto a cell's top and its 4 sheets. */
-		function writeFoamRect(c, foam, frame) {
+		/** Writes one quad's foam frame rect, alpha and colour (`foam` null = none: alpha 0, white). */
+		function paintQuad(q, foam, frame, alpha) {
 			const rect = foam && atlasTex ? foam.rects[frame] ?? null : null;
 			const ex = texelU * .01;
 			const ey = texelV * .01;
@@ -13000,30 +13021,51 @@ void main() {
 			const r1 = rect ? rect.y + ey : 0;
 			const r2 = rect ? rect.w - 2 * ex : 0;
 			const r3 = rect ? rect.h - 2 * ey : 0;
-			for (const q of [
-				c * 5,
-				SHEET0 + c * 4,
-				SHEET0 + c * 4 + 1,
-				SHEET0 + c * 4 + 2,
-				SHEET0 + c * 4 + 3
-			]) for (let v = 0; v < 4; v++) foamRects.set([
-				r0,
-				r1,
-				r2,
-				r3
-			], (q * 4 + v) * 4);
-		}
-		/** Writes a cell's foam alpha (opacity x strength) onto its top (when shown) and its 4 sheets. */
-		function writeFoamAlpha(c, foam, strength) {
-			const a = foam ? foam.opacity * strength : 0;
-			const top = c * 5 * 4;
-			foams.fill(levels[cells[c]] > 0 ? a : 0, top, top + 4);
-			const sheet = (SHEET0 + c * 4) * 4;
-			foams.fill(a, sheet, sheet + 16);
+			const col = foam ? foam.color : [
+				1,
+				1,
+				1
+			];
+			for (let v = 0; v < 4; v++) {
+				foamRects.set([
+					r0,
+					r1,
+					r2,
+					r3
+				], (q * 4 + v) * 4);
+				foamColors.set(col, (q * 4 + v) * 3);
+			}
+			foams.fill(foam ? alpha : 0, q * 4, q * 4 + 4);
 		}
 		/**
-		* Places (or hides) a cell's 4 falling sheets from the current levels and
-		* writes all its foam attributes. Returns whether its foam frames animate.
+		* Writes a cell's foam attributes (current frame, opacity x strength,
+		* colour): its 4 sheets from the cliff foam, its 2 pour quads from the pour,
+		* and its top (when shown) from whichever of the two is more opaque.
+		*/
+		function paintFoam(c, now) {
+			const e = foamStrength(c, now);
+			const p = pourStrength(c, now);
+			const edge = e > 0 ? foamLookOf(foamType[c]) : null;
+			const pour = p > 0 ? foamLookOf(pourType[c]) : null;
+			const ef = edge ? foamFrameAt(c, edge, now) : 0;
+			const pf = pour ? foamFrameAt(c, pour, now) : 0;
+			foamFrame[c] = edge ? ef : -1;
+			pourFrame[c] = pour ? pf : -1;
+			const ea = edge ? edge.opacity * e : 0;
+			const pa = pour ? pour.opacity * p : 0;
+			const sheetQ = SHEET0 + c * 4;
+			for (let n = 0; n < 4; n++) paintQuad(sheetQ + n, edge, ef, ea);
+			const pourQ = POUR0 + c * 2;
+			paintQuad(pourQ, pour, pf, pa);
+			paintQuad(pourQ + 1, pour, pf, pa);
+			const usePour = pa > ea;
+			const topAlpha = levels[cells[c]] > 0 ? Math.max(ea, pa) : 0;
+			paintQuad(c * 5, usePour ? pour : edge, usePour ? pf : ef, topAlpha);
+		}
+		/**
+		* Places (or hides) a cell's 4 falling sheets and 2 pour quads from the
+		* current levels and writes all its foam attributes. Returns whether its
+		* foam frames animate.
 		*/
 		function syncFoamCell(c, now) {
 			const i = cells[c];
@@ -13112,23 +13154,96 @@ void main() {
 				kinds.fill(2, q * 4, q * 4 + 4);
 				scrolls.fill(scroll, q * 4, q * 4 + 4);
 			}
-			const frame = foam ? foamFrameAt(c, foam, now) : 0;
-			foamFrame[c] = foam ? frame : -1;
-			writeFoamRect(c, foam, frame);
-			writeFoamAlpha(c, foam, strength);
-			const col = foam ? foam.color : [
-				1,
-				1,
-				1
-			];
-			for (const q of [
-				c * 5,
-				sheetQ,
-				sheetQ + 1,
-				sheetQ + 2,
-				sheetQ + 3
-			]) for (let v = 0; v < 4; v++) foamColors.set(col, (q * 4 + v) * 3);
-			return !!foam && foam.rects.length > 1 && foam.frameMs > 0;
+			const ps = pourStrength(c, now);
+			if (!pourTarget[c] && ps <= 0 && pourFadeFrom[c] > 0) {
+				pourType[c] = 0;
+				pourHeight[c] = 0;
+				pourEdge[c] = 0;
+				pourFadeFrom[c] = 0;
+			}
+			const pour = ps > 0 ? foamLookOf(pourType[c]) : null;
+			const pourQ = POUR0 + c * 2;
+			const pourTop = floor + pourHeight[c] / levelsPerStep * worldUnitsPerStep;
+			if (!pour || pourTop - bottom <= 1e-6) kinds.fill(-1, pourQ * 4, pourQ * 4 + 8);
+			else {
+				const w = VOXEL_POUR_WIDTH * tileSize;
+				const cx = x0 + tileSize / 2;
+				const cz = z0 + tileSize / 2;
+				const edgeBit = pourEdge[c];
+				const spans = edgeBit === 1 ? [[
+					cx - w / 2,
+					z0 + SHEET_INSET,
+					cx + w / 2,
+					z0 + SHEET_INSET
+				]] : edgeBit === 2 ? [[
+					cx - w / 2,
+					z1 - SHEET_INSET,
+					cx + w / 2,
+					z1 - SHEET_INSET
+				]] : edgeBit === 4 ? [[
+					x0 + SHEET_INSET,
+					cz - w / 2,
+					x0 + SHEET_INSET,
+					cz + w / 2
+				]] : edgeBit === 8 ? [[
+					x1 - SHEET_INSET,
+					cz - w / 2,
+					x1 - SHEET_INSET,
+					cz + w / 2
+				]] : [[
+					cx - w / 2,
+					cz,
+					cx + w / 2,
+					cz
+				], [
+					cx,
+					cz - w / 2,
+					cx,
+					cz + w / 2
+				]];
+				const u0 = .5 - VOXEL_POUR_WIDTH / 2;
+				const u1 = .5 + VOXEL_POUR_WIDTH / 2;
+				const h = (pourTop - bottom) / tileSize;
+				const pourScroll = pour.frameMs > 0 ? 4 * pour.frameMs : 0;
+				for (let k = 0; k < 2; k++) {
+					const q = pourQ + k;
+					const span = spans[k];
+					if (!span) {
+						kinds.fill(-1, q * 4, q * 4 + 4);
+						continue;
+					}
+					const [ax, az, bx, bz] = span;
+					positions.set([
+						ax,
+						pourTop,
+						az,
+						bx,
+						pourTop,
+						bz,
+						bx,
+						bottom,
+						bz,
+						ax,
+						bottom,
+						az
+					], q * 12);
+					locals.set([
+						u0,
+						h,
+						u1,
+						h,
+						u1,
+						0,
+						u0,
+						0
+					], q * 8);
+					kinds.fill(2, q * 4, q * 4 + 4);
+					scrolls.fill(pourScroll, q * 4, q * 4 + 4);
+				}
+			}
+			paintFoam(c, now);
+			const animates = (f) => !!f && f.rects.length > 1 && f.frameMs > 0;
+			return animates(foam) || animates(pour);
 		}
 		function sync() {
 			for (let c = 0; c < cellCount; c++) levels[cells[c]] = fluidLevel(field.mass[cells[c]], levelsPerStep);
@@ -13238,7 +13353,7 @@ void main() {
 			}
 			ownUniforms.uAtlas.value = atlasTex;
 			ownUniforms.uHasAtlas.value = atlasTex ? 1 : 0;
-			fading = [...new Set(fading)].filter((c) => !foamTarget[c] && foamStrength(c, now) > 0);
+			fading = [...new Set(fading)].filter((c) => isFading(c, now));
 			posAttr.needsUpdate = true;
 			uvAttr.needsUpdate = true;
 			colorAttr.needsUpdate = true;
@@ -13273,6 +13388,43 @@ void main() {
 			}
 			sync();
 		}
+		function setPours(pours) {
+			const now = clock();
+			const wantHeight = new Float32Array(cellCount);
+			const wantType = new Uint8Array(cellCount);
+			const wantEdge = new Uint8Array(cellCount);
+			for (const p of pours ?? []) {
+				if (!p || typeof p !== "object") continue;
+				const { cell, type, height: h } = p;
+				if (!Number.isInteger(cell) || cell < 0 || cell >= width * height) continue;
+				const c = slot[cell];
+				if (c < 0) continue;
+				if (typeof h !== "number" || !Number.isFinite(h) || h <= 0) continue;
+				if (!Number.isInteger(type) || type <= 0 || type > 255 || !foamLookOf(type)) continue;
+				if (h <= wantHeight[c]) continue;
+				const e = Number(p.edge) || 0;
+				wantHeight[c] = h;
+				wantType[c] = type;
+				wantEdge[c] = e === 1 || e === 2 || e === 4 || e === 8 ? e : 0;
+			}
+			for (let c = 0; c < cellCount; c++) {
+				if (wantHeight[c] > 0) {
+					pourTarget[c] = 1;
+					pourType[c] = wantType[c];
+					pourHeight[c] = wantHeight[c];
+					pourEdge[c] = wantEdge[c];
+					pourFadeFrom[c] = 1;
+					continue;
+				}
+				if (pourTarget[c]) {
+					pourTarget[c] = 0;
+					pourFadeFrom[c] = 1;
+					pourFadeStart[c] = now;
+					if (foamFadeMs > 0) fading.push(c);
+				}
+			}
+			sync();
+		}
 		mesh.onBeforeRender = () => {
 			const now = clock();
 			ownUniforms.uTime.value = now;
@@ -13289,39 +13441,41 @@ void main() {
 				kindAttr.needsUpdate = true;
 				shadeAttr.needsUpdate = true;
 			}
-			let rectDirty = false;
+			let foamDirty = false;
 			for (const c of foamAnimated) {
-				const foam = foamLookOf(foamType[c]);
-				if (!foam) continue;
-				const f = foamFrameAt(c, foam, now);
-				if (f === foamFrame[c]) continue;
-				foamFrame[c] = f;
-				writeFoamRect(c, foam, f);
-				rectDirty = true;
+				const edge = foamStrength(c, now) > 0 ? foamLookOf(foamType[c]) : null;
+				const pour = pourStrength(c, now) > 0 ? foamLookOf(pourType[c]) : null;
+				const ef = edge ? foamFrameAt(c, edge, now) : -1;
+				const pf = pour ? foamFrameAt(c, pour, now) : -1;
+				if (ef === foamFrame[c] && pf === pourFrame[c]) continue;
+				paintFoam(c, now);
+				foamDirty = true;
 			}
-			if (rectDirty) foamRectAttr.needsUpdate = true;
 			if (fading.length > 0) {
 				let ended = false;
+				const kept = [];
 				for (const c of fading) {
-					const strength = foamStrength(c, now);
-					writeFoamAlpha(c, foamLookOf(foamType[c]), strength);
-					if (strength <= 0) ended = true;
+					const edgeDone = !foamTarget[c] && fadeFrom[c] > 0 && foamStrength(c, now) <= 0;
+					const pourDone = !pourTarget[c] && pourFadeFrom[c] > 0 && pourStrength(c, now) <= 0;
+					if (edgeDone || pourDone) {
+						ended = true;
+						if (!syncFoamCell(c, now)) foamAnimated = foamAnimated.filter((a) => a !== c);
+					} else paintFoam(c, now);
+					if (isFading(c, now)) kept.push(c);
 				}
-				foamAttr.needsUpdate = true;
+				fading = kept;
+				foamDirty = true;
 				if (ended) {
-					fading = fading.filter((c) => {
-						if (foamStrength(c, now) > 0) return true;
-						syncFoamCell(c, now);
-						foamAnimated = foamAnimated.filter((a) => a !== c);
-						return false;
-					});
 					kindAttr.needsUpdate = true;
 					posAttr.needsUpdate = true;
-					foamRectAttr.needsUpdate = true;
-					foamColorAttr.needsUpdate = true;
 					scrollAttr.needsUpdate = true;
 					localAttr.needsUpdate = true;
 				}
+			}
+			if (foamDirty) {
+				foamRectAttr.needsUpdate = true;
+				foamAttr.needsUpdate = true;
+				foamColorAttr.needsUpdate = true;
 			}
 		};
 		sync();
@@ -13330,6 +13484,7 @@ void main() {
 			material,
 			sync,
 			setFoam,
+			setPours,
 			setLook(typeId, look) {
 				if (typeId <= 0) return;
 				if (look) looks.set(typeId, resolveLook(typeId, look));
@@ -13378,6 +13533,7 @@ void main() {
 	exports.SHEET_SCROLL_FRAMES = SHEET_SCROLL_FRAMES;
 	exports.THEMES = THEMES;
 	exports.THEME_KEYS = THEME_KEYS;
+	exports.VOXEL_POUR_WIDTH = VOXEL_POUR_WIDTH;
 	exports.attachDecorator = attachDecorator;
 	exports.attachKeybindings = attachKeybindings;
 	exports.attachMinimap = attachMinimap;

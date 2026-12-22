@@ -18,6 +18,19 @@ export declare const FALL_FROM_S = 2;
 export declare const FALL_FROM_W = 4;
 /** `setFoam` mask bit: fluid falls into this cell from its east neighbour (x + 1). */
 export declare const FALL_FROM_E = 8;
+/** Width of a source pour's stream, as a fraction of `tileSize`. */
+export declare const VOXEL_POUR_WIDTH = 0.3;
+/** A stream of fluid falling inside one cell (see `VoxelFluidSurfaceHandle.setPours`). */
+export interface VoxelPour {
+    /** Field cell index, `z * width + x`. */
+    cell: number;
+    /** Core fluid type id whose foam look the stream uses. */
+    type: number;
+    /** Where the stream starts, in fluid levels above the cell's `floorElevation`. */
+    height: number;
+    /** One `FALL_FROM_*` bit: the stream runs down that edge of the cell. 0 or absent = the middle. */
+    edge?: number;
+}
 /** How a fluid type's foam looks where it falls (see `VoxelFluidSurfaceHandle.setFoam`). */
 export interface VoxelFluidFoam {
     /**
@@ -112,6 +125,15 @@ export interface VoxelFluidSurfaceHandle {
      * `sync()`. Not kept by the field: pass the masks again after changing it.
      */
     setFoam(falls: ArrayLike<number> | null): void;
+    /**
+     * Draws a stream from each pour's height down to the cell's fluid top (its
+     * floor when dry), with foam on that top. A type without a foam look draws
+     * nothing. Entries off the grid, on a solid cell or without a finite height
+     * above 0 are ignored; of two on one cell the taller wins. A cell no longer
+     * listed fades over `foamFadeMs`; `null` = none. Calls `sync()`. `setFoam`
+     * is independent of it.
+     */
+    setPours(pours: readonly VoxelPour[] | null): void;
     /** Sets the surface's fog, normally the same values given to the renderer. */
     setFog(color: THREE.ColorRepresentation, near: number, far: number): void;
     /** Sets the fixed surface light multiplier. */
