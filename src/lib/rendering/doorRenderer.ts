@@ -41,6 +41,8 @@ export interface DoorMeshDeps {
   resolver: ((name: string) => number) | undefined;
   /** Solid-cell predicate, used to compute AO for the two frame faces. */
   isSolid: (x: number, z: number) => boolean;
+  /** Per-corner AO for the frame faces. Default: `computeFaceAO`. */
+  faceAO?: typeof computeFaceAO;
   /** Build a single-sided atlas material shared by both frame faces. */
   createFrameMaterial: () => THREE.Material;
   /** Build a double-sided atlas material for the sliding pane. */
@@ -58,6 +60,12 @@ export interface DoorHandle {
 
 type FaceDir = "north" | "south" | "east" | "west";
 
+/** True for a door you pass going north or south, false for one you pass going east or west. */
+export function doorFacesZ(yaw: number): boolean {
+  const normalized = (((yaw % Math.PI) + Math.PI) % Math.PI);
+  return normalized < Math.PI / 4 || normalized > (Math.PI * 3) / 4;
+}
+
 /**
  * Which two wall-style directions a door's frames face, derived from `yaw`.
  * By convention side A is the lower-coordinate neighbour (north/west) and
@@ -65,9 +73,7 @@ type FaceDir = "north" | "south" | "east" | "west";
  * `frameTile`/`frameTileBack` map to A/B in that order.
  */
 function axisDirs(yaw: number): { a: FaceDir; b: FaceDir } {
-  const normalized = (((yaw % Math.PI) + Math.PI) % Math.PI);
-  const isZFacing = normalized < Math.PI / 4 || normalized > (Math.PI * 3) / 4;
-  return isZFacing ? { a: "north", b: "south" } : { a: "west", b: "east" };
+  return doorFacesZ(yaw) ? { a: "north", b: "south" } : { a: "west", b: "east" };
 }
 
 /** Position/rotation/outward-normal for the wall-style boundary in `dir`, matching the main wall-emission convention exactly. */
@@ -121,7 +127,7 @@ const FRAME_DEPTH_OFFSET = 0.1;
 
 /** Build the renderable meshes for one door and return its control handle. */
 export function createDoorMesh(door: DoorRecord, deps: DoorMeshDeps): DoorHandle {
-  const { scene, tileSize, floor, doorHeight, packedAtlas, resolver, isSolid } = deps;
+  const { scene, tileSize, floor, doorHeight, packedAtlas, resolver, isSolid, faceAO = computeFaceAO } = deps;
   const wallMidY = floor+doorHeight / 2;
   const { a: dirA, b: dirB } = axisDirs(door.yaw);
   const boundaryA = boundaryFor(dirA, door.x, door.z, tileSize);
@@ -160,8 +166,8 @@ export function createDoorMesh(door: DoorRecord, deps: DoorMeshDeps): DoorHandle
     tileUvRect(door.visual.frameTileBack ?? door.visual.frameTile, packedAtlas, resolver),
   ];
   const frameAo = new Float32Array(8);
-  frameAo.set(computeFaceAO(isSolid, door.x, door.z, dirA), 0);
-  frameAo.set(computeFaceAO(isSolid, door.x, door.z, dirB), 4);
+  frameAo.set(faceAO(isSolid, door.x, door.z, dirA), 0);
+  frameAo.set(faceAO(isSolid, door.x, door.z, dirB), 4);
   const frameCellX = new Float32Array([door.x, door.x]);
   const frameCellZ = new Float32Array([door.z, door.z]);
   const frameNormals = new Float32Array([

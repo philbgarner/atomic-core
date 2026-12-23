@@ -85,6 +85,63 @@ export function computeFaceAO(
 }
 
 /**
+ * Per-corner values for `ambientOcclusionMode: "corners"`, returned as
+ * [tl, tr, bl, br] in the same face-local UV order as `computeFaceAO`. Each is
+ * exactly 0 (a real inner corner, where two walls meet) or 1 (anything else),
+ * so flat walls, corridor floors and outward corners stay fully lit.
+ *
+ * Floors and ceilings: 0 where both side neighbours at that corner are solid;
+ * the diagonal cell is ignored. Walls: 0 down the whole side whose neighbour
+ * cell along the wall is solid. `(cx, cz)` is the open cell the face is seen
+ * from. Pure; no THREE dependency.
+ */
+export function computeFaceCorners(
+  isSol: (x: number, z: number) => boolean,
+  cx: number,
+  cz: number,
+  dir: "floor" | "ceil" | "north" | "south" | "east" | "west",
+): [number, number, number, number] {
+  const n = isSol;
+  const both = (a: boolean, b: boolean) => (a && b ? 0 : 1);
+  const side = (l: boolean, r: boolean): [number, number, number, number] => {
+    const L = l ? 0 : 1;
+    const R = r ? 0 : 1;
+    return [L, R, L, R];
+  };
+  if (dir === "floor" || dir === "ceil") {
+    const w = n(cx - 1, cz);
+    const e = n(cx + 1, cz);
+    const no = n(cx, cz - 1);
+    const so = n(cx, cz + 1);
+    return dir === "floor"
+      ? [both(w, no), both(e, no), both(w, so), both(e, so)]
+      : [both(w, so), both(e, so), both(w, no), both(e, no)];
+  }
+  if (dir === "north") return side(n(cx - 1, cz), n(cx + 1, cz));
+  if (dir === "south") return side(n(cx + 1, cz), n(cx - 1, cz));
+  if (dir === "west") return side(n(cx, cz + 1), n(cx, cz - 1));
+  if (dir === "east") return side(n(cx, cz - 1), n(cx, cz + 1));
+  return [1, 1, 1, 1];
+}
+
+/**
+ * `computeFaceCorners` for a floor-step panel on the `dir` side of `(cx, cz)`.
+ * The panel is seen from the lower neighbour on that side, where it is the wall
+ * facing back to `(cx, cz)`, so the corners are that cell's.
+ */
+export function computeFloorSkirtCorners(
+  isSol: (x: number, z: number) => boolean,
+  cx: number,
+  cz: number,
+  dir: "north" | "south" | "east" | "west",
+): [number, number, number, number] {
+  if (dir === "north") return computeFaceCorners(isSol, cx, cz - 1, "south");
+  if (dir === "south") return computeFaceCorners(isSol, cx, cz + 1, "north");
+  if (dir === "west") return computeFaceCorners(isSol, cx - 1, cz, "east");
+  return computeFaceCorners(isSol, cx + 1, cz, "west");
+}
+
+/**
  * Per-corner AO for a vertical skirt face (floor-step or ceiling-step panel).
  * Skirts face AWAY from the current cell toward the lower/higher neighbour,
  * so their UV x-axis is mirrored relative to the matching wall direction.

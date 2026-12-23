@@ -194,6 +194,8 @@ uniform vec2 uPadScale;
 uniform vec2 uTexel;
 // Effect clock, seconds.
 uniform float uFxTime;
+// Placed lights: ambient plus lights where the sprite stands (1,1,1 = fully lit).
+uniform vec3 uCellLightRgb;
 
 varying vec2 vUv;
 varying float vFogDist;
@@ -243,7 +245,7 @@ void main() {
     return;
   }
 
-  vec3 lightAccum = ambientLightColor;
+  vec3 lightAccum = ambientLightColor * uCellLightRgb;
   #if NUM_POINT_LIGHTS > 0
     for (int i = 0; i < NUM_POINT_LIGHTS; i++) {
       vec3 lVec = pointLights[i].position - vViewPos;

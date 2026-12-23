@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { CELL_LIGHT_GLSL } from "./cellLighting";
 
 /**
  * basicLighting.ts
@@ -9,7 +10,10 @@ import * as THREE from "three";
  *   1. Ambient occlusion (AO) — baked per-face corner values darken geometry
  *      where walls, floors, and ceilings meet. Intensity is controlled by the
  *      uAoIntensity uniform (0 = disabled, 1 = maximum darkening). Set via
- *      ambientOcclusion option on createDungeonRenderer.
+ *      ambientOcclusion option on createDungeonRenderer. With uAoCornerMode = 1
+ *      (ambientOcclusionMode: "corners") the corner values are 0 only at real
+ *      inner corners and the shade is worked out per fragment, fading out over
+ *      half a cell, so flat walls and corridor floors keep full brightness.
  *
  *   2. Directional surface lighting — a per-surface brightness multiplier that
  *      makes depth and orientation readable without dynamic lights:
@@ -46,7 +50,8 @@ import * as THREE from "three";
  *
  * Responsibilities (in order):
  *   1. Clip UV height for partial-height skirt panels (aSurface.z = uvHeightScale).
- *   2. Select the AO corner value for this vertex from aAoCorners.
+ *   2. Select the AO corner value for this vertex from aAoCorners, and pass all
+ *      four corners and the raw UV through for the per-fragment corner mode.
  *   3. Rotate the tile UV in 90° steps (aSurface.y = uvRotation).
  *   4. Map local UV into the atlas rect (aUvRect.xy = origin, aUvRect.zw = size).
  *   5. Compute cell-relative overlay UV (aCellFace.xy / uDungeonSize).
@@ -139,6 +144,11 @@ uniform float uWallLightMax;
 // 0 (default) = always the normal's side (walls; their backs are culled).
 uniform float uLightFromViewSide;
 
+// Placed-light map (cellLighting.ts): the level size in cells and the world
+// size of a cell, to find this vertex's place inside its lit cell.
+uniform vec2  uCellLightGrid;
+uniform float uCellTileSize;
+
 // ── Varyings ──────────────────────────────────────────────────────────────────
 varying vec2  vAtlasUv;     // Final atlas UV after rect mapping + rotation
 varying vec2  vTileOrigin;  // Top-left corner of the atlas tile rect (for clamping)
@@ -147,6 +157,8 @@ varying vec2  vLocalUv;     // Local UV within the tile [0,1]² after rotation
 varying vec2  vOverlayUv;   // UV into the overlay lookup texture
 varying float vFogDist;     // Eye-space distance used for linear fog
 varying float vAo;          // Interpolated AO value for this fragment [0,1]
+varying vec4  vAoCorners;   // All four AO corners: tl, tr, bl, br (corner mode)
+varying vec3  vFaceUv;      // Raw face UV (before clip and rotation); .z = 1 on a vertical face
 varying float vFacingLight; // Directional surface brightness multiplier
 varying vec3  vViewPos;     // Eye-space position for scene point light attenuation
 varying float vRowIndex;    // Row index forwarded to fragment for per-row base override
@@ -154,6 +166,7 @@ varying float vTileId;      // Base atlas tile ID (palette-band variant lookup)
 varying vec2  vLightUv;     // UV into the palette-band light-level texture
 varying vec4  vTint;        // Per-instance multiply tint (rgb) + strength (a)
 varying float vIsWall;      // 1 for wall/skirt faces (read the G wall level), 0 for floor/ceiling
+varying vec2  vCellLightUv; // UV into the placed-light map, inside the lit cell's own four texels
 #ifdef NORMAL_MAP
 varying vec3 vBumpT; // view-space texture +u axis (after the UV rotation)
 varying vec3 vBumpB; // view-space texture +v axis
@@ -176,6 +189,10 @@ void main() {
   else if (uv.x >= 0.5 && uv.y >= 0.5) vAo = aAoCorners.y; // top-right
   else if (uv.x < 0.5 && uv.y <  0.5) vAo = aAoCorners.z; // bottom-left
   else                                  vAo = aAoCorners.w; // bottom-right
+  // Vertical faces are told by the instance's own normal: skirts carry no
+  // aCellFace normal, so vIsWall doesn't cover them.
+  vAoCorners = aAoCorners;
+  vFaceUv    = vec3(uv, abs(normalize((instanceMatrix * vec4(0.0, 0.0, 1.0, 0.0)).xyz).y) < 0.5 ? 1.0 : 0.0);
 
   // ── 3. Rotate UV within the tile (0=0°, 1=90°CCW, 2=180°, 3=270°CCW) ──────
   int iRot = int(floor(aSurface.y + 0.5));
@@ -237,6 +254,16 @@ void main() {
   vLightUv = (aCellFace.xy + lightN + 0.5) / uLightGridSize;
   vIsWall  = (aCellFace.z != 0.0 || aCellFace.w != 0.0) ? 1.0 : 0.0;
 
+  // Placed lights read the same open cell. The map holds a 2x2 texel block per
+  // cell; the UV stays between the block's texel centres, so the linear filter
+  // never blends in another cell's light.
+  // A floor step stands on the edge between its own cell and the lower one it is
+  // seen from. Open neighbours have the same light along their shared edge, so
+  // its own cell gives the lower cell's light there.
+  vec2 litCell = aCellFace.xy + lightN;
+  vec2 inCell  = clamp(worldPos.xz / uCellTileSize - litCell, 0.0, 1.0);
+  vCellLightUv = (litCell * 2.0 + 0.5 + inCell) / (2.0 * uCellLightGrid);
+
   // ── 11. Bump tangent frame (NORMAL_MAP only) ───────────────────────────────
   // Every atlas mesh is an InstancedMesh of a unit PlaneGeometry (normal +Z),
   // and makeFaceMatrix composes rotation × scale (w, h, 1), so the matrix
@@ -267,7 +294,9 @@ void main() {
  *      (walls, floors, ceilings separately via uOverlayLookup).
  *   3. Skirt overlays      — up to 4 additional overlay IDs for skirt/edge panels
  *      (uSkirtLookup, same RGBA encoding as the surface-painter lookup).
- *   4. Ambient occlusion   — corner-darkening via vAo × uAoIntensity.
+ *   4. Ambient occlusion   — corner-darkening via vAo × uAoIntensity; with
+ *                            uAoCornerMode = 1, a per-fragment shade from the
+ *                            real inner corners (vAoCorners) instead of vAo.
  *   5. Directional lighting — surface-orientation brightness via vFacingLight.
  *   5.2 Bump               — only with NORMAL_MAP defined: a torch raised
  *                            uBumpLightRise above the camera shades the
@@ -277,11 +306,14 @@ void main() {
  *                            Flat texels and amount 0 give exactly 1.0.
  *   5.5 Sky light tint     — multiplicative RGB tint (uSkyLightColor); white = no-op.
  *                            Non-white only on sky-panel faces (outsideLight option).
- *   6. Fog                 — linear blend to uFogColor over [uFogNear, uFogFar].
+ *   6. Lights              — scene ambient (× uCellAmbient) plus the placed-light
+ *                            map (uCellLight), capped at full brightness, then
+ *                            scene point lights.
+ *   7. Fog                 — linear blend to uFogColor over [uFogNear, uFogFar].
  *
  * With PALETTE_BANDS defined, steps 1–3 sample light-level variants of each
  * tile (looked up per cell from uLightLevel/uVariantLookup), overlays use a
- * binary alpha test, and steps 4–6 are replaced by a flat output: the variant
+ * binary alpha test, and steps 4–7 are replaced by a flat output: the variant
  * colour, or uFogColor for cells past the last band.
  */
 export const BASIC_ATLAS_FRAG = /* glsl */ `
@@ -303,6 +335,9 @@ uniform float uFogFar;
 //   1   = fully-occluded corners go black.
 // Applied as: color *= mix(1 - uAoIntensity, 1.0, vAo)
 uniform float uAoIntensity;
+// 0 = soft: the interpolated vAo. 1 = corners: only real inner corners darken,
+// worked out per fragment from vAoCorners.
+uniform float uAoCornerMode;
 
 // Sky / outside light color tint applied at step 5.5.
 // Non-white only when outsideLight.color is set by the caller.
@@ -316,6 +351,13 @@ uniform sampler2D uCeilHeightLookup;
 // 0.0 = apply uSkyLightColor unconditionally (sky panels — always tinted).
 // 1.0 = gate by uCeilHeightLookup: only tint cells where ceilHeight ≈ 0 (open sky).
 uniform float uSkyFromLookup;
+
+// Placed lights: 2W×2H map of the light at each open cell's corners
+// (cellLighting.ts), and the scale on the scene's ambient light. The defaults,
+// a 1×1 zero texture and 1.0, change nothing.
+uniform sampler2D uCellLight;
+uniform vec2      uCellLightGrid;
+uniform float     uCellAmbient;
 
 // ── Surface-painter overlay system ───────────────────────────────────────────
 // Each grid cell can have up to 4 atlas tile IDs composited over the base tile.
@@ -361,6 +403,8 @@ varying vec2  vLocalUv;     // Local UV within the tile [0,1]² after rotation
 varying vec2  vOverlayUv;   // UV into the overlay / skirt lookup textures
 varying float vFogDist;     // Eye-space distance for fog
 varying float vAo;          // Interpolated AO corner value [0,1]
+varying vec4  vAoCorners;   // All four AO corners: tl, tr, bl, br (corner mode)
+varying vec3  vFaceUv;      // Raw face UV; .z = 1 on a vertical face
 varying float vFacingLight; // Directional surface brightness multiplier
 varying vec3  vViewPos;     // Eye-space position for scene point light attenuation
 varying float vRowIndex;    // Row index for per-row base override lookup
@@ -368,6 +412,7 @@ varying float vTileId;      // Base atlas tile ID (-1 = unknown)
 varying vec2  vLightUv;     // UV into uLightLevel for this face's lit cell
 varying vec4  vTint;        // Per-instance multiply tint rgb + strength (0 = none)
 varying float vIsWall;      // 1 = wall/skirt face (use G wall level), 0 = floor/ceiling
+varying vec2  vCellLightUv; // UV into uCellLight for this face's lit cell
 
 #ifdef NORMAL_MAP
 // ── Normal-mapped bump lighting (only when NORMAL_MAP is defined) ────────────
@@ -415,6 +460,7 @@ vec3 compositeOverlay(vec3 base, vec4 oc) {
 #endif
 }
 
+${CELL_LIGHT_GLSL}
 // Look up tile ID's UV rect from the 1D tileUvLookup and return the atlas UV
 // at vLocalUv within that rect (clamped half a texel inside it).
 vec2 overlayTileUv(float id) {
@@ -531,7 +577,23 @@ void main() {
   // vAo=1 (open corner) → multiplier = 1.0 (no change).
   // vAo=0 (fully boxed corner) → multiplier = (1 - uAoIntensity).
   // At uAoIntensity=0 the term is always 1.0; the pass costs a single multiply.
-  color.rgb *= mix(1.0 - uAoIntensity, 1.0, vAo);
+  //
+  // Corner mode: each dark corner fades out over half a cell. Per fragment,
+  // because interpolating corner values per vertex shades a quad's two
+  // triangles unevenly and darkens all of a wall with a corner at both ends.
+  float ao = vAo;
+  if (uAoCornerMode > 0.5) {
+    float l = clamp(1.0 - 2.0 * vFaceUv.x, 0.0, 1.0);
+    float r = clamp(2.0 * vFaceUv.x - 1.0, 0.0, 1.0);
+    float b = clamp(1.0 - 2.0 * vFaceUv.y, 0.0, 1.0);
+    float t = clamp(2.0 * vFaceUv.y - 1.0, 0.0, 1.0);
+    vec4 dark = 1.0 - vAoCorners; // tl, tr, bl, br
+    float occ = vFaceUv.z > 0.5
+      ? dark.x * l + dark.y * r
+      : dark.x * l * t + dark.y * r * t + dark.z * l * b + dark.w * r * b;
+    ao = 1.0 - occ;
+  }
+  color.rgb *= mix(1.0 - uAoIntensity, 1.0, ao);
 
   // ── 5. Directional surface lighting ───────────────────────────────────────
   // vFacingLight is computed per-vertex in the vertex shader and interpolated:
@@ -592,7 +654,10 @@ void main() {
   // To use dynamic lighting: lower/remove the ambient, add THREE.PointLight objects
   // to renderer.scene. Attach a PointLight to renderer.camera for a player torch.
   {
-    vec3 lightAccum = ambientLightColor;
+    // Placed lights fill in the darkness: the ambient plus the map is capped at
+    // full brightness. Scene point lights add on top, without a cap.
+    vec3 lightAccum = ambientLightColor * uCellAmbient;
+    lightAccum = min(lightAccum + cellLightRgb(vCellLightUv), max(ambientLightColor, vec3(1.0)));
     #if NUM_POINT_LIGHTS > 0
       for (int i = 0; i < NUM_POINT_LIGHTS; i++) {
         vec3  lVec  = pointLights[i].position - vViewPos;
@@ -686,6 +751,8 @@ export function makeBasicAtlasUniforms(params: {
   dungeonSize?: THREE.Vector2;
   /** AO darkening strength in [0,1]. 0 (default) = disabled. */
   aoIntensity?: number;
+  /** Darken only real inner corners, per fragment (`ambientOcclusionMode: "corners"`). Default: `false`. */
+  aoCornerMode?: boolean;
   /**
    * Camera forward direction projected onto the XZ plane.
    * Set to (-sin(yaw), -cos(yaw)) and updated every RAF tick.
@@ -759,6 +826,14 @@ export function makeBasicAtlasUniforms(params: {
   bumpAmount?: number;
   /** View-space height of the bump light above the camera. Default: 0. */
   bumpLightRise?: number;
+  /** Placed-light map (see cellLighting.ts). Default: a 1×1 zero texture. */
+  cellLight?: THREE.Texture;
+  /** Level size in cells for `cellLight`. Default: (1, 1). */
+  cellLightGrid?: THREE.Vector2;
+  /** World size of one cell. Default: 1. */
+  cellTileSize?: number;
+  /** Scale on the scene's ambient light. Default: 1. */
+  cellAmbient?: number;
 }): Record<string, { value: unknown }> {
   const defaultTex = makeSinglePixelTex();
   return {
@@ -768,6 +843,7 @@ export function makeBasicAtlasUniforms(params: {
     uFogNear:        { value: params.fogNear },
     uFogFar:         { value: params.fogFar },
     uAoIntensity:    { value: params.aoIntensity ?? 0 },
+    uAoCornerMode:   { value: params.aoCornerMode ? 1 : 0 },
     uCamDir:         { value: params.camDir ?? new THREE.Vector2(0, -1) },
     uSurfaceLight:   { value: params.surfaceLight ?? 1.0 },
     uWallLightMin:   { value: params.wallLightMin ?? 0.9 },
@@ -789,6 +865,10 @@ export function makeBasicAtlasUniforms(params: {
     uNormalAtlas:       { value: params.normalAtlas ?? makeFlatNormalTex() },
     uBumpAmount:        { value: params.bumpAmount ?? 1 },
     uBumpLightRise:     { value: params.bumpLightRise ?? 0 },
+    uCellLight:         { value: params.cellLight ?? defaultTex },
+    uCellLightGrid:     { value: params.cellLightGrid ?? new THREE.Vector2(1, 1) },
+    uCellTileSize:      { value: params.cellTileSize ?? 1 },
+    uCellAmbient:       { value: params.cellAmbient ?? 1 },
   };
 }
 

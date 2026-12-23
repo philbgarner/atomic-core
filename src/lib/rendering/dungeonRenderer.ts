@@ -52,6 +52,8 @@ import {
   makeVariantTexture,
   findOffPaletteColors,
 } from "./paletteBands";
+import { computeCellLighting, sampleCellLighting } from "./cellLighting";
+import type { CellLight, CellLightKind } from "./cellLighting";
 import type {
   LightingMode,
   LightSource,
@@ -82,13 +84,15 @@ export type { SkyboxFaces, SkyboxOptions } from "./skybox";
 import {
   HALF_PI,
   computeFaceAO,
+  computeFaceCorners,
+  computeFloorSkirtCorners,
   computeSkirtFaceAO,
   makeFaceMatrix,
   buildInstancedMesh,
   packFaceTint,
 } from "./atlasGeometry";
 import type { DoorRecord } from "../dungeon/doors";
-import { createDoorMesh } from "./doorRenderer";
+import { createDoorMesh, doorFacesZ } from "./doorRenderer";
 import type { DoorHandle } from "./doorRenderer";
 import { computeEntityMovePosition } from "../entities/moveAnim";
 import type { EntityMoveAnimState } from "../entities/moveAnim";
@@ -315,6 +319,20 @@ export type DungeonRendererOptions = {
    * no atlas is provided.
    */
   ambientOcclusion?: boolean | number;
+  /**
+   * What `ambientOcclusion` darkens. Fixed at creation.
+   *
+   * - `"soft"` (default) — every edge where a face meets a solid cell, so flat
+   *   walls and corridor floors get darker too.
+   * - `"corners"` — only real inner corners: where two walls meet, and the
+   *   floor and ceiling at that same corner. The shade fades out over half a
+   *   cell; flat walls, corridor floors and outward corners are unchanged.
+   *
+   * In `"corners"` mode, passing `ambientOcclusion: 0` still builds the corner
+   * data, so `setAmbientOcclusion()` works later without a rebuild.
+   * `openSkyLighting` has no effect in this mode.
+   */
+  ambientOcclusionMode?: "soft" | "corners";
   /**
    * Tune the directional surface lighting multipliers.
    * All fields are optional; omit the whole object to use defaults.
@@ -857,6 +875,29 @@ export type DungeonRenderer = {
   /** The bump amount in effect (after clamping). */
   getBumpAmount(): number;
   /**
+   * Placed lights for shaded lighting. `ambient` (0..1, default 1) scales the
+   * scene's ambient light; `lights` then fill in the darkness, up to full
+   * brightness per channel, so at ambient 1 they show nothing. Solid cells
+   * and closed doors block light; a door that opens or closes updates it. Replaces the previous lights; `null` turns it off. Lights are
+   * kept across `rebuild()`. Ignored in `'paletteBands'` mode.
+   */
+  setCellLighting(
+    opts: { ambient?: number; lights: readonly CellLight[] } | null,
+  ): void;
+  /**
+   * The light at a point, per channel 0..1: ambient plus placed lights, capped.
+   * `x` and `z` are in cells (2.5 is the middle of cell 2).
+   */
+  cellLightAt(x: number, z: number): [number, number, number];
+  /**
+   * The live placed-light uniforms, shared by every atlas material. Assign
+   * these same objects to a custom material to light it with them.
+   */
+  readonly cellLightUniforms: Record<
+    "uCellLight" | "uCellLightGrid" | "uCellTileSize" | "uCellAmbient",
+    { value: unknown }
+  >;
+  /**
    * Start a particle emitter (gas, flames, sparks, projectiles, …). Particles
    * are palette-safe square points stepped every frame, so they animate in
    * real time between turns. See {@link ParticleEmitterSpec}.
@@ -939,7 +980,14 @@ export function createDungeonRenderer(
       : typeof options.ambientOcclusion === "number"
         ? Math.max(0, Math.min(1, options.ambientOcclusion))
         : 0;
-  const aoEnabled = aoIntensity > 0;
+  const aoMode = options.ambientOcclusionMode ?? "soft";
+  // Corner mode keeps its data at strength 0, for a later setAmbientOcclusion().
+  const aoEnabled =
+    aoIntensity > 0 ||
+    (aoMode === "corners" &&
+      options.ambientOcclusion !== undefined &&
+      options.ambientOcclusion !== false);
+  const faceAO = aoMode === "corners" ? computeFaceCorners : computeFaceAO;
   const sl = options.surfaceLighting ?? {};
   const floorLight = sl.floor ?? 0.85;
   const ceilLight = sl.ceiling ?? 0.95;
@@ -1129,6 +1177,92 @@ export function createDungeonRenderer(
   let bumpAmount = sanitizeBump(options.bumpAmount ?? 1);
   const bumpLightRise = options.bumpLightRise ?? tileSize * 0.5;
 
+  // ── Placed lights ─────────────────────────────────────────────────────────
+  // One set of uniform objects shared by every atlas material (assigned after
+  // the uniform merge, which copies), so one update reaches them all.
+  const noCellLightTex = new THREE.DataTexture(new Uint8Array(4), 1, 1, THREE.RGBAFormat);
+  noCellLightTex.needsUpdate = true;
+  const cellLightUniforms = {
+    uCellLight: { value: noCellLightTex as THREE.Texture },
+    uCellLightGrid: { value: new THREE.Vector2(1, 1) },
+    uCellTileSize: { value: tileSize },
+    uCellAmbient: { value: 1 },
+  };
+  let cellAmbient = 1;
+  let cellLights: readonly CellLight[] = [];
+  let cellLightsChanged = false;
+  let cellLightMap: Float32Array | null = null; // null = no lights
+  let cellLightTex: THREE.DataTexture | null = null;
+  // What each cell did to light when the map was last computed.
+  let cellLightKinds: CellLightKind[] = [];
+
+  /** Solid cells and closed doors, row by row. */
+  function readCellLightKinds(width: number, height: number): CellLightKind[] {
+    const isSolid = makeIsSolid();
+    const kinds: CellLightKind[] = [];
+    for (let z = 0; z < height; z++)
+      for (let x = 0; x < width; x++) kinds.push(isSolid(x, z) ? "solid" : "open");
+    for (const d of game.dungeon.doors.list) {
+      if (d.open || d.x < 0 || d.z < 0 || d.x >= width || d.z >= height) continue;
+      const i = d.z * width + d.x;
+      if (kinds[i] === "open") kinds[i] = doorFacesZ(d.yaw) ? "doorNS" : "doorEW";
+    }
+    return kinds;
+  }
+
+  /**
+   * Recompute and upload the light map. Does nothing when the lights, the
+   * solid cells and the doors are as they were last time. Off in
+   * 'paletteBands' mode.
+   */
+  function refreshCellLighting(): void {
+    const outputs = game.dungeon.outputs;
+    const off = lightingMode === "paletteBands";
+    cellLightUniforms.uCellAmbient.value = off ? 1 : cellAmbient;
+    if (off || !outputs || cellLights.length === 0) {
+      cellLightMap = null;
+      cellLightUniforms.uCellLight.value = noCellLightTex;
+      return;
+    }
+    const { width, height } = outputs;
+    const kinds = readCellLightKinds(width, height);
+    const grid = cellLightUniforms.uCellLightGrid.value;
+    if (
+      cellLightMap && !cellLightsChanged &&
+      grid.x === width && grid.y === height &&
+      kinds.every((k, i) => k === cellLightKinds[i])
+    ) return;
+    cellLightKinds = kinds;
+    cellLightsChanged = false;
+    const size = width * height * 16;
+    if (cellLightMap?.length !== size) cellLightMap = new Float32Array(size);
+    computeCellLighting(cellLightMap, width, height, cellLights, (x, z) => kinds[z * width + x]!);
+    if (cellLightTex?.image.width !== width * 2 || cellLightTex.image.height !== height * 2) {
+      cellLightTex?.dispose();
+      cellLightTex = new THREE.DataTexture(
+        new Uint16Array(size), width * 2, height * 2, THREE.RGBAFormat, THREE.HalfFloatType,
+      );
+      cellLightTex.magFilter = THREE.LinearFilter;
+      cellLightTex.minFilter = THREE.LinearFilter;
+      cellLightTex.colorSpace = THREE.NoColorSpace;
+    }
+    const half = cellLightTex.image.data as unknown as Uint16Array;
+    for (let i = 0; i < size; i++) half[i] = THREE.DataUtils.toHalfFloat(cellLightMap[i]!);
+    cellLightTex.needsUpdate = true;
+    cellLightUniforms.uCellLight.value = cellLightTex;
+    grid.set(width, height);
+  }
+
+  /** The light at a point in cells, per channel 0..1: ambient plus placed lights, capped. */
+  function cellLightAt(x: number, z: number): [number, number, number] {
+    const ambient = cellLightUniforms.uCellAmbient.value;
+    const grid = cellLightUniforms.uCellLightGrid.value;
+    const light = cellLightMap
+      ? sampleCellLighting(cellLightMap, grid.x, grid.y, x, z)
+      : [0, 0, 0];
+    return light.map((v) => Math.min(1, ambient + v)) as [number, number, number];
+  }
+
   /** Toggle the NORMAL_MAP define and push bump uniforms into one atlas material. */
   function applyNormalsToMaterial(mat: THREE.ShaderMaterial): void {
     const want = normalTex !== null;
@@ -1273,6 +1407,7 @@ export function createDungeonRenderer(
   }
 
   const billboardPalette: BillboardPalette = {
+    lightAt: cellLightAt,
     levelAt: paletteLevelAt,
     levelCount: () => paletteCfg.bands.length,
     variant: (id, level) => variantFor(variantTable, tileUvCount, id, level),
@@ -1525,6 +1660,7 @@ export function createDungeonRenderer(
           overlayLookup: overlayFloor.tex,
           dungeonSize: new THREE.Vector2(1, 1),
           aoIntensity,
+          aoCornerMode: aoMode === "corners",
           surfaceLight,
           wallLightMin,
           wallLightMax,
@@ -1535,6 +1671,7 @@ export function createDungeonRenderer(
       ]),
       side: THREE.FrontSide,
     });
+    Object.assign(mat.uniforms, cellLightUniforms);
     atlasMaterials.push(mat);
     applyPaletteToMaterial(mat);
     applyNormalsToMaterial(mat);
@@ -1718,7 +1855,7 @@ export function createDungeonRenderer(
       cellXs.push(behind ? faceCx - normalX : faceCx);
       cellZs.push(behind ? faceCz - normalZ : faceCz);
       if (aoEnabled && aoDir) {
-        const v = computeFaceAO(isSolid, faceCx, faceCz, aoDir);
+        const v = faceAO(isSolid, faceCx, faceCz, aoDir);
         aoCornerArr.push(v[0], v[1], v[2], v[3]);
       } else {
         aoCornerArr.push(1, 1, 1, 1);
@@ -2035,6 +2172,7 @@ export function createDungeonRenderer(
     if (!outputs) return;
     dungeonBuilt = true;
     rotationRebuildQueued = false;
+    refreshCellLighting();
 
     // Push the ceilingHeightOffset texture into floor/skirt materials so the
     // shader can gate sky tinting to open-sky cells only (raw byte 0 = sentinel).
@@ -2212,8 +2350,8 @@ export function createDungeonRenderer(
           //floorOffsets.push(0);//fvo);	we don't need this. why did it exist? we can send fvo with the mesh and then it works with raycasting correctly???
           floorCellMap.push({ cx, cz });
           if (aoEnabled) {
-            const v = computeFaceAO(isSolid, cx, cz, "floor");
-            if (openSkyLighting > 0) {
+            const v = faceAO(isSolid, cx, cz, "floor");
+            if (openSkyLighting > 0 && aoMode === "soft") {
               const adj =
                 !isOpenSky &&
                 (isOpenSkyCeil(cx, cz - 1) ||
@@ -2256,7 +2394,7 @@ export function createDungeonRenderer(
           //ceilOffsets.push(cvo); not needed. push cvo thru with the mesh instead so raycasting works
           ceilCellMap.push({ cx, cz });
           if (aoEnabled) {
-            const v = computeFaceAO(isSolid, cx, cz, "ceil");
+            const v = faceAO(isSolid, cx, cz, "ceil");
             ceilsAo.push(v[0], v[1], v[2], v[3]);
           }
         }
@@ -2292,7 +2430,7 @@ export function createDungeonRenderer(
           wallNormals.push(0, 1); // north wall faces south (+Z)
           wallCellMap.push({ cx, cz: cz - 1 }); // solid cell to the north
           if (aoEnabled) {
-            const v = computeFaceAO(isSolid, cx, cz, "north");
+            const v = faceAO(isSolid, cx, cz, "north");
             wallsAo.push(v[0], v[1], v[2], v[3]);
           }
         }
@@ -2325,7 +2463,7 @@ export function createDungeonRenderer(
           wallNormals.push(0, -1); // south wall faces north (-Z)
           wallCellMap.push({ cx, cz: cz + 1 }); // solid cell to the south
           if (aoEnabled) {
-            const v = computeFaceAO(isSolid, cx, cz, "south");
+            const v = faceAO(isSolid, cx, cz, "south");
             wallsAo.push(v[0], v[1], v[2], v[3]);
           }
         }
@@ -2356,7 +2494,7 @@ export function createDungeonRenderer(
           wallNormals.push(1, 0); // west wall faces east (+X)
           wallCellMap.push({ cx: cx - 1, cz }); // solid cell to the west
           if (aoEnabled) {
-            const v = computeFaceAO(isSolid, cx, cz, "west");
+            const v = faceAO(isSolid, cx, cz, "west");
             wallsAo.push(v[0], v[1], v[2], v[3]);
           }
         }
@@ -2387,7 +2525,7 @@ export function createDungeonRenderer(
           wallNormals.push(-1, 0); // east wall faces west (-X)
           wallCellMap.push({ cx: cx + 1, cz }); // solid cell to the east
           if (aoEnabled) {
-            const v = computeFaceAO(isSolid, cx, cz, "east");
+            const v = faceAO(isSolid, cx, cz, "east");
             wallsAo.push(v[0], v[1], v[2], v[3]);
           }
         }
@@ -2410,7 +2548,13 @@ export function createDungeonRenderer(
             const rem = stepH - fullPanels * tileSize;
             const isBlockingFloor = (nx: number, nz: number) =>
               isSolid(nx, nz) || (openFloorVal(nx, nz) ?? 128) > nfVal;
-            const ao = aoEnabled? computeFaceAO(isSolid, cx, cz, dir): null;
+            // The panel is seen from the lower neighbour, as that cell's wall
+            // facing back here; corner mode reads the corners from there.
+            const ao = !aoEnabled
+              ? null
+              : aoMode === "corners"
+                ? computeFloorSkirtCorners(isSolid, cx, cz, dir)
+                : computeFaceAO(isSolid, cx, cz, dir);
             for (let i = 0; i < fullPanels; i++) {
               const midY = neighborFloorY + i * tileSize + tileSize / 2;
               floorEdges.push(
@@ -2465,7 +2609,7 @@ export function createDungeonRenderer(
             const s = spec(wallTiles, dir, wallId);
             const fullPanels = Math.floor(gapH / tileSize);
             const rem = gapH - fullPanels * tileSize;
-            const ao = aoEnabled ? computeFaceAO(isSolid, cx, cz, dir) : null;
+            const ao = aoEnabled ? faceAO(isSolid, cx, cz, dir) : null;
             for (let i = 0; i < fullPanels; i++) {
               const midY = i * tileSize + tileSize / 2;
               floorWallSkirtEdges.push(makeFaceMatrix(mx,floor + tileSize + midY,mz,0,ry,0,tileSize,tileSize,),);
@@ -2592,7 +2736,7 @@ export function createDungeonRenderer(
 			// we used to use computeSkirtFaceAO here, apparently because the texture was flipped.
 			// but why was it flipped in the first place?! that was wrong. so now we use computeFaceAO and it works.
 			// there's a possibility not using openCeilVal is bad somehow, but i can't find any evidence to support that
-            const ao = aoEnabled? computeFaceAO(isSolid, cx, cz, dir): null;	//computeSkirtFaceAO(isBlockingCeil, cx, cz, dir);
+            const ao = aoEnabled? faceAO(isSolid, cx, cz, dir): null;	//computeSkirtFaceAO(isBlockingCeil, cx, cz, dir);
 
 			// for unknown reasons, textures here are flipped. i couldn't find what caused this, so
 			// i've "fixed" it by using -tileSize to flip again. we should track down the real bug tho..
@@ -2642,7 +2786,7 @@ export function createDungeonRenderer(
 							const s = spec(wallTiles, dir, wallId);
 							const fullPanels = Math.floor(gapH / tileSize);
 							const rem = gapH - fullPanels * tileSize;
-							const ao = aoEnabled ? computeFaceAO(isSolid, cx, cz, dir) : null;
+							const ao = aoEnabled ? faceAO(isSolid, cx, cz, dir) : null;
 							for (let i = 0; i < fullPanels; i++) {
 								const midY = ceilingH + i * tileSize + tileSize / 2;
 								ceilWallSkirtEdges.push(makeFaceMatrix(mx, midY, mz, 0, ry, 0, tileSize, tileSize));
@@ -3127,6 +3271,7 @@ export function createDungeonRenderer(
           packedAtlas,
           resolver,
           isSolid: isSolidForDoors,
+          faceAO,
           createFrameMaterial: () => makeAtlasMaterial(-1.0),
           // The pane is one two-sided plane: light it from the side it's seen from.
           createPaneMaterial: () => makeAtlasMaterialDoubleSide(-1.0, true),
@@ -3858,6 +4003,7 @@ export function createDungeonRenderer(
   }
   game.events.on("cell-paint", onCellPaint);
   game.events.on("cell-solid-changed", onCellSolidChanged);
+  game.events.on("door-state", refreshCellLighting);
 
   // ── Internal addLayer ─────────────────────────────────────────────────────
   function internalAddLayer(spec: LayerSpec): LayerHandle {
@@ -3993,6 +4139,7 @@ export function createDungeonRenderer(
     },
     setDoors(doors) {
       syncDoors(doors);
+      refreshCellLighting();
     },
     worldToScreen(gridX, gridZ, worldY) {
       const wx = (gridX + 0.5) * tileSize;
@@ -4229,6 +4376,7 @@ export function createDungeonRenderer(
       lightingMode = mode;
       syncPaletteMaterials();
       recomputeLightLevels();
+      refreshCellLighting();
     },
     setPaletteBands(opts) {
       paletteOpts = { ...paletteOpts, ...opts };
@@ -4275,6 +4423,24 @@ export function createDungeonRenderer(
     getBumpAmount() {
       return bumpAmount;
     },
+    setCellLighting(opts) {
+      const ambient = opts?.ambient;
+      cellAmbient =
+        typeof ambient === "number" && Number.isFinite(ambient)
+          ? Math.max(0, Math.min(1, ambient))
+          : 1;
+      const next: CellLight[] = (opts?.lights ?? []).map((l) => ({ ...l, color: [...l.color] }));
+      const same = (a: CellLight, b: CellLight | undefined) =>
+        !!b && a.x === b.x && a.z === b.z && a.brightness === b.brightness &&
+        a.radius === b.radius && a.color.every((c, k) => c === b.color[k]);
+      if (next.length !== cellLights.length || !next.every((l, i) => same(l, cellLights[i]))) {
+        cellLights = next;
+        cellLightsChanged = true;
+      }
+      refreshCellLighting();
+    },
+    cellLightAt,
+    cellLightUniforms,
     validatePalette(palette) {
       renderFrame(false);
       const gl = glRenderer.getContext();
@@ -4296,6 +4462,7 @@ export function createDungeonRenderer(
       game.events.off("turn", onTurn);
       game.events.off("cell-paint", onCellPaint);
       game.events.off("cell-solid-changed", onCellSolidChanged);
+      game.events.off("door-state", refreshCellLighting);
       game.animations.off("move", onEntityMove);
       entityMoveAnimMap.clear();
       idleCallbacks.clear();
@@ -4316,6 +4483,8 @@ export function createDungeonRenderer(
       tileUvLookupTex?.dispose();
       variantTex?.dispose();
       lightGrid.tex.dispose();
+      cellLightTex?.dispose();
+      noCellLightTex.dispose();
       if (overlayFloor !== defSurf) overlayFloor.tex.dispose();
       if (overlayWall !== defSurf) overlayWall.tex.dispose();
       if (overlayCeil !== defSurf) overlayCeil.tex.dispose();

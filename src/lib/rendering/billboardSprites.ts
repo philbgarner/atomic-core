@@ -92,8 +92,9 @@ export interface SpriteMap {
 }
 
 /**
- * Palette-band hooks supplied by the dungeon renderer so billboards can swap
- * their tiles for light-level variants. See paletteBands.ts.
+ * Lighting hooks supplied by the dungeon renderer: palette-band ones so
+ * billboards can swap their tiles for light-level variants (see
+ * paletteBands.ts), and the placed light for shaded lighting.
  */
 export interface BillboardPalette {
 	/** Light level at a cell (0 = brightest), or `null` when `'paletteBands'` is off. */
@@ -102,6 +103,11 @@ export interface BillboardPalette {
 	levelCount(): number;
 	/** Swap a tile ID for its variant at `level`. */
 	variant(id: number, level: number): number;
+	/**
+	 * Shaded lighting: the light at a point, per channel 0..1 (ambient plus
+	 * placed lights). In cells, fractional: 2.5 is the middle of cell 2.
+	 */
+	lightAt?(x: number, z: number): [number, number, number];
 }
 
 // ---------------------------------------------------------------------------
@@ -462,6 +468,7 @@ export function createBillboard(
 				uPadScale: { value: new THREE.Vector2(1, 1) },
 				uTexel: { value: new THREE.Vector2(1 / 64, 1 / 64) },
 				uFxTime: { value: 0 },
+				uCellLightRgb: { value: new THREE.Vector3(1, 1, 1) },
 			};
 			const uniforms = THREE.UniformsUtils.merge([
 				THREE.UniformsLib.lights,
@@ -538,6 +545,9 @@ export function createBillboard(
 			const rawLevel = palette?.levelAt(Math.round(ent.x), Math.round(ent.z)) ?? null;
 			const level = rawLevel === null ? null : spriteMap.emissive ? 0 : rawLevel;
 			const levelCount = palette?.levelCount() ?? 1;
+			// Placed lights: one value for the whole sprite, from where it stands
+			// (mid-glide too), whatever its sprite offset.
+			const cellLight = palette?.lightAt?.(ent.x + 0.5, ent.z + 0.5);
 
 			// Effect stack: swap programs only when the resolved type list changes.
 			const { stages, signature } = resolveBillboardEffects(placement?.effects);
@@ -580,6 +590,7 @@ export function createBillboard(
 					tintRgb?.[2] ?? 1,
 				);
 				layerMat.uniforms.uTintStrength!.value = tintStrength;
+				if (cellLight) (layerMat.uniforms.uCellLightRgb!.value as THREE.Vector3).fromArray(cellLight);
 				layerMat.uniforms.uFxTime!.value = fxTime;
 				writeStageUniforms(layerMat.uniforms, stages);
 				const pxW = rect.w * atlasW > 0 ? rect.w * atlasW : spriteMap.frameSize.w;

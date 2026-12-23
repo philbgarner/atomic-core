@@ -23,7 +23,7 @@
 // - Sides are plain colour (the shade colour, or the band's first frame's
 //   average colour times its foreground colour), darkened by `sideShade`.
 // - Glyph pixels and sides are opaque; nothing fades with depth. Lit like a shaded floor (surface light x (ambient +
-//   point lights)), then fogged.
+//   placed lights + point lights)), then fogged.
 //
 // - Foam under falling water (optional, per type: `VoxelFluidLook.foam`). The
 //   host works out where fluid falls each turn and passes one bitmask per
@@ -56,6 +56,7 @@
 import * as THREE from "three";
 import type { FluidField } from "../fluid/fluid";
 import { DEFAULT_FLUID_LEVELS_PER_STEP, fluidLevel } from "../fluid/fluid";
+import { CELL_LIGHT_GLSL } from "./cellLighting";
 import type { DungeonRenderer } from "./dungeonRenderer";
 import type { PackedAtlas, PackedSprite } from "./textureLoader";
 import { spriteToUvRect } from "./textureLoader";
@@ -281,8 +282,13 @@ attribute float aFoam;
 attribute vec3 aFoamColor;
 // Sheets: ms per tile of downward scroll; 0 = still.
 attribute float aScroll;
+// The grid cell the quad belongs to.
+attribute vec2 aCell;
 
 uniform float uTime;
+// The renderer's placed-light map (see cellLighting.ts).
+uniform vec2  uCellLightGrid;
+uniform float uCellTileSize;
 
 varying vec2 vUv;
 varying vec3 vColor;
@@ -296,6 +302,7 @@ varying vec4 vFoamRect;
 varying float vFoam;
 varying vec3 vFoamColor;
 varying float vScrollOffset;
+varying vec2 vCellLightUv;
 
 void main() {
   vUv = uv;
@@ -309,6 +316,10 @@ void main() {
   vFoamColor = aFoamColor;
   // Constant over a quad, so it is worked out here at full precision.
   vScrollOffset = aScroll > 0.0 ? fract(uTime / aScroll) : 0.0;
+  // Inside the owning cell's own four texels, so a side on a cell edge is lit
+  // from its own cell and no light bleeds in from the next one.
+  vec2 inCell = clamp((modelMatrix * vec4(position, 1.0)).xz / uCellTileSize - aCell, 0.0, 1.0);
+  vCellLightUv = (aCell * 2.0 + 0.5 + inCell) / (2.0 * uCellLightGrid);
   vec4 eyePos = modelViewMatrix * vec4(position, 1.0);
   vViewPos = eyePos.xyz;
   vFogDist = length(eyePos.xyz);
@@ -328,6 +339,10 @@ uniform float uFogNear;
 uniform float uFogFar;
 // Marker for headless shader checks: the voxel fluid surface.
 uniform float uVoxelShade;
+// Placed lights: the light map and the scale on the scene's ambient light.
+uniform sampler2D uCellLight;
+uniform vec2 uCellLightGrid;
+uniform float uCellAmbient;
 
 varying vec2 vUv;
 varying vec3 vColor;
@@ -341,7 +356,8 @@ varying vec4 vFoamRect;
 varying float vFoam;
 varying vec3 vFoamColor;
 varying float vScrollOffset;
-
+varying vec2 vCellLightUv;
+${CELL_LIGHT_GLSL}
 void main() {
   if (vKind < -0.5) discard;
   vec3 color;
@@ -387,7 +403,8 @@ void main() {
   if (alpha <= 0.0) discard;
   color *= uSurfaceLight * uVoxelShade;
   {
-    vec3 lightAccum = ambientLightColor;
+    vec3 lightAccum = ambientLightColor * uCellAmbient;
+    lightAccum = min(lightAccum + cellLightRgb(vCellLightUv), max(ambientLightColor, vec3(1.0)));
     #if NUM_POINT_LIGHTS > 0
       for (int i = 0; i < NUM_POINT_LIGHTS; i++) {
         vec3  lVec  = pointLights[i].position - vViewPos;
@@ -601,6 +618,7 @@ export function createVoxelFluidSurface(
   const foams = new Float32Array(quadCount * 4);
   const foamColors = new Float32Array(quadCount * 4 * 3).fill(1);
   const scrolls = new Float32Array(quadCount * 4);
+  const cellXZ = new Float32Array(quadCount * 4 * 2);
   const indices = new Uint32Array(quadCount * 6);
   for (let q = 0; q < quadCount; q++) {
     const v = q * 4;
@@ -632,6 +650,10 @@ export function createVoxelFluidSurface(
     const z0 = z * tileSize;
     const z1 = z0 + tileSize;
     positions.set([x0, 0, z0, x1, 0, z0, x1, 0, z1, x0, 0, z1], c * 5 * 12);
+    // Every quad of the cell: top and 4 sides, 4 sheets, 2 pour quads.
+    for (const [q, n] of [[c * 5, 5], [SHEET0 + c * 4, 4], [POUR0 + c * 2, 2]] as const) {
+      for (let v = q * 4; v < (q + n) * 4; v++) cellXZ.set([x, z], v * 2);
+    }
     // Top local uv: the north edge is the frame's top, like the band uvs.
     locals.set([0, 1, 1, 1, 1, 0, 0, 0], c * 5 * 8);
   }
@@ -659,6 +681,7 @@ export function createVoxelFluidSurface(
   geometry.setAttribute("aFoam", foamAttr);
   geometry.setAttribute("aFoamColor", foamColorAttr);
   geometry.setAttribute("aScroll", scrollAttr);
+  geometry.setAttribute("aCell", new THREE.BufferAttribute(cellXZ, 2));
   geometry.setIndex(new THREE.BufferAttribute(indices, 1));
   // Bounds cover the grid up to a generous height, since tops move every sync.
   geometry.boundingSphere = new THREE.Sphere(
@@ -681,7 +704,7 @@ export function createVoxelFluidSurface(
     vertexShader: VOXEL_VERT,
     fragmentShader: VOXEL_FRAG,
     lights: true,
-    uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.lights), ...ownUniforms },
+    uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.lights), ...renderer.cellLightUniforms, ...ownUniforms },
     // Glyph pixels and sides are opaque; only a translucent shade (background), foam and sheets blend.
     transparent: true,
     depthWrite: true,
