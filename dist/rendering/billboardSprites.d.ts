@@ -70,8 +70,9 @@ export interface SpriteMap {
     lightBands?: number[];
 }
 /**
- * Palette-band hooks supplied by the dungeon renderer so billboards can swap
- * their tiles for light-level variants. See paletteBands.ts.
+ * Lighting hooks supplied by the dungeon renderer: palette-band ones so
+ * billboards can swap their tiles for light-level variants (see
+ * paletteBands.ts), and the placed light for shaded lighting.
  */
 export interface BillboardPalette {
     /** Light level at a cell (0 = brightest), or `null` when `'paletteBands'` is off. */
@@ -80,6 +81,11 @@ export interface BillboardPalette {
     levelCount(): number;
     /** Swap a tile ID for its variant at `level`. */
     variant(id: number, level: number): number;
+    /**
+     * Shaded lighting: the light at a point, per channel 0..1 (ambient plus
+     * placed lights). In cells, fractional: 2.5 is the middle of cell 2.
+     */
+    lightAt?(x: number, z: number): [number, number, number];
 }
 /**
  * Per-placement adjustments applied on top of a billboard's sprite layers

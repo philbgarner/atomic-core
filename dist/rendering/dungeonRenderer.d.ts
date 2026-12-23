@@ -2,6 +2,7 @@ import { GameHandle } from '../api/createGame';
 import { EntityBase, ObjectPlacement } from '../entities/types';
 import { DirectionFaceMap } from './tileAtlas';
 import { PackedAtlas } from './textureLoader';
+import { CellLight } from './cellLighting';
 import { LightingMode, LightSource, PaletteBandsOptions, PaletteCheckResult } from './paletteBands';
 import { EmitterHandle, ParticleEmitterSpec } from './particles';
 import { PaletteCheckOptions } from './paletteCheck';
@@ -263,6 +264,20 @@ export type DungeonRendererOptions = {
      * no atlas is provided.
      */
     ambientOcclusion?: boolean | number;
+    /**
+     * What `ambientOcclusion` darkens. Fixed at creation.
+     *
+     * - `"soft"` (default) — every edge where a face meets a solid cell, so flat
+     *   walls and corridor floors get darker too.
+     * - `"corners"` — only real inner corners: where two walls meet, and the
+     *   floor and ceiling at that same corner. The shade fades out over half a
+     *   cell; flat walls, corridor floors and outward corners are unchanged.
+     *
+     * In `"corners"` mode, passing `ambientOcclusion: 0` still builds the corner
+     * data, so `setAmbientOcclusion()` works later without a rebuild.
+     * `openSkyLighting` has no effect in this mode.
+     */
+    ambientOcclusionMode?: "soft" | "corners";
     /**
      * Tune the directional surface lighting multipliers.
      * All fields are optional; omit the whole object to use defaults.
@@ -776,6 +791,29 @@ export type DungeonRenderer = {
     setBumpAmount(amount: number): void;
     /** The bump amount in effect (after clamping). */
     getBumpAmount(): number;
+    /**
+     * Placed lights for shaded lighting. `ambient` (0..1, default 1) scales the
+     * scene's ambient light; `lights` then fill in the darkness, up to full
+     * brightness per channel, so at ambient 1 they show nothing. Solid cells
+     * and closed doors block light; a door that opens or closes updates it. Replaces the previous lights; `null` turns it off. Lights are
+     * kept across `rebuild()`. Ignored in `'paletteBands'` mode.
+     */
+    setCellLighting(opts: {
+        ambient?: number;
+        lights: readonly CellLight[];
+    } | null): void;
+    /**
+     * The light at a point, per channel 0..1: ambient plus placed lights, capped.
+     * `x` and `z` are in cells (2.5 is the middle of cell 2).
+     */
+    cellLightAt(x: number, z: number): [number, number, number];
+    /**
+     * The live placed-light uniforms, shared by every atlas material. Assign
+     * these same objects to a custom material to light it with them.
+     */
+    readonly cellLightUniforms: Record<"uCellLight" | "uCellLightGrid" | "uCellTileSize" | "uCellAmbient", {
+        value: unknown;
+    }>;
     /**
      * Start a particle emitter (gas, flames, sparks, projectiles, …). Particles
      * are palette-safe square points stepped every frame, so they animate in

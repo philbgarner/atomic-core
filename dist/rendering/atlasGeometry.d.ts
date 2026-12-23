@@ -9,6 +9,24 @@ export declare const HALF_PI: number;
  */
 export declare function computeFaceAO(isSol: (x: number, z: number) => boolean, cx: number, cz: number, dir: "floor" | "ceil" | "north" | "south" | "east" | "west"): [number, number, number, number];
 /**
+ * Per-corner values for `ambientOcclusionMode: "corners"`, returned as
+ * [tl, tr, bl, br] in the same face-local UV order as `computeFaceAO`. Each is
+ * exactly 0 (a real inner corner, where two walls meet) or 1 (anything else),
+ * so flat walls, corridor floors and outward corners stay fully lit.
+ *
+ * Floors and ceilings: 0 where both side neighbours at that corner are solid;
+ * the diagonal cell is ignored. Walls: 0 down the whole side whose neighbour
+ * cell along the wall is solid. `(cx, cz)` is the open cell the face is seen
+ * from. Pure; no THREE dependency.
+ */
+export declare function computeFaceCorners(isSol: (x: number, z: number) => boolean, cx: number, cz: number, dir: "floor" | "ceil" | "north" | "south" | "east" | "west"): [number, number, number, number];
+/**
+ * `computeFaceCorners` for a floor-step panel on the `dir` side of `(cx, cz)`.
+ * The panel is seen from the lower neighbour on that side, where it is the wall
+ * facing back to `(cx, cz)`, so the corners are that cell's.
+ */
+export declare function computeFloorSkirtCorners(isSol: (x: number, z: number) => boolean, cx: number, cz: number, dir: "north" | "south" | "east" | "west"): [number, number, number, number];
+/**
  * Per-corner AO for a vertical skirt face (floor-step or ceiling-step panel).
  * Skirts face AWAY from the current cell toward the lower/higher neighbour,
  * so their UV x-axis is mirrored relative to the matching wall direction.

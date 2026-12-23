@@ -5368,6 +5368,192 @@
 		}
 	}
 	//#endregion
+	//#region src/lib/rendering/cellLighting.ts
+	/**
+	* Alpha of a closed door cell's texels, which tells the shader (and
+	* `sampleCellLighting`) to switch sides at the middle of the cell instead of
+	* blending across the pane. Every other texel has alpha 1.
+	*/
+	var DOOR_NS_ALPHA = 0;
+	var DOOR_EW_ALPHA = -1;
+	var CORNER_DX = [
+		-1,
+		1,
+		-1,
+		1
+	];
+	var CORNER_DZ = [
+		-1,
+		-1,
+		1,
+		1
+	];
+	/**
+	* Fill `out` (RGBA floats, `2*width` by `2*height` texels) with the light at
+	* each open cell's four corners. Cell (x, z) owns texels (2x, 2z) north-west,
+	* (2x+1, 2z) north-east, (2x, 2z+1) south-west and (2x+1, 2z+1) south-east.
+	* Solid cells get 0. Alpha is 1, except in closed doors (see `CellLightKind`).
+	*
+	* A corner is shared by up to four cells. Its light is the falloff at that
+	* point, scaled by how many of the cells there can see the light, counting only
+	* cells joined to this one by a shared side. So neighbouring open cells agree
+	* on their shared corners (no seams), and two cells that touch only diagonally
+	* between two blocking ones stay apart (no leaks). A closed door's
+	* corners are those of the open cell on that side of it.
+	*
+	* Lights outside the grid, or whose brightness or radius isn't a finite number
+	* above 0, are skipped. A light's own cell never blocks it. `kindAt` is only
+	* called for cells inside the grid.
+	*/
+	function computeCellLighting(out, width, height, lights, kindAt) {
+		out.fill(0);
+		for (let i = 3; i < out.length; i += 4) out[i] = 1;
+		const usable = lights.filter((l) => l.x >= 0 && l.z >= 0 && l.x < width && l.z < height && Number.isFinite(l.brightness) && l.brightness > 0 && Number.isFinite(l.radius) && l.radius > 0);
+		if (usable.length === 0) return;
+		const W = width + 2;
+		const blocks = new Uint8Array(W * (height + 2)).fill(1);
+		const doors = [];
+		for (let z = 0; z < height; z++) for (let x = 0; x < width; x++) {
+			const kind = kindAt(x, z);
+			blocks[(z + 1) * W + x + 1] = kind === "open" ? 0 : 1;
+			if (kind === "doorNS" || kind === "doorEW") doors.push({
+				x,
+				z,
+				ns: kind === "doorNS"
+			});
+		}
+		const seen = new Int32Array(blocks.length);
+		const lit = new Int32Array(blocks.length);
+		const queue = [];
+		usable.forEach((light, index) => {
+			const n = index + 1;
+			const lx = Math.floor(light.x);
+			const lz = Math.floor(light.z);
+			const reach = Math.ceil(light.radius) + 1;
+			computeFov(lx, lz, {
+				radius: Math.min(reach, width + height),
+				isOpaque: (x, z) => x < 0 || z < 0 || x >= width || z >= height || blocks[(z + 1) * W + x + 1] === 1,
+				visit: (x, z) => {
+					if (x >= 0 && z >= 0 && x < width && z < height) seen[(z + 1) * W + x + 1] = n;
+				}
+			});
+			const start = (lz + 1) * W + lx + 1;
+			lit[start] = n;
+			queue.length = 0;
+			queue.push(start);
+			for (let q = 0; q < queue.length; q++) {
+				const c = queue[q];
+				for (const next of [
+					c - 1,
+					c + 1,
+					c - W,
+					c + W
+				]) {
+					if (seen[next] !== n || lit[next] === n || blocks[next]) continue;
+					lit[next] = n;
+					queue.push(next);
+				}
+			}
+			const [r, g, b] = light.color.map((c) => Number.isFinite(c) ? Math.max(0, c) * light.brightness : 0);
+			const x0 = Math.max(0, lx - reach), x1 = Math.min(width - 1, lx + reach);
+			const z0 = Math.max(0, lz - reach), z1 = Math.min(height - 1, lz + reach);
+			for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) {
+				const c = (z + 1) * W + x + 1;
+				if (blocks[c]) continue;
+				for (let k = 0; k < 4; k++) {
+					const dx = CORNER_DX[k];
+					const dz = CORNER_DZ[k] * W;
+					const sideX = blocks[c + dx] === 0;
+					const sideZ = blocks[c + dz] === 0;
+					const diag = (sideX || sideZ) && blocks[c + dx + dz] === 0;
+					let cells = 1;
+					let count = lit[c] === n ? 1 : 0;
+					if (sideX) {
+						cells++;
+						if (lit[c + dx] === n) count++;
+					}
+					if (sideZ) {
+						cells++;
+						if (lit[c + dz] === n) count++;
+					}
+					if (diag) {
+						cells++;
+						if (lit[c + dx + dz] === n) count++;
+					}
+					if (count === 0) continue;
+					const px = x + (k & 1) - (lx + .5);
+					const pz = z + (k >> 1) - (lz + .5);
+					const t = 1 - Math.sqrt(px * px + pz * pz) / light.radius;
+					if (t <= 0) continue;
+					const f = t * t * (3 - 2 * t) * count / cells;
+					const o = ((2 * z + (k >> 1)) * 2 * width + 2 * x + (k & 1)) * 4;
+					out[o] = out[o] + r * f;
+					out[o + 1] = out[o + 1] + g * f;
+					out[o + 2] = out[o + 2] + b * f;
+				}
+			}
+		});
+		const texel = (x, z) => (z * 2 * width + x) * 4;
+		for (const { x, z, ns } of doors) for (let k = 0; k < 4; k++) {
+			const tx = 2 * x + (k & 1);
+			const tz = 2 * z + (k >> 1);
+			const to = texel(tx, tz);
+			out[to + 3] = ns ? DOOR_NS_ALPHA : DOOR_EW_ALPHA;
+			const fx = ns ? tx : tx + CORNER_DX[k];
+			const fz = ns ? tz + CORNER_DZ[k] : tz;
+			if (blocks[((fz >> 1) + 1) * W + (fx >> 1) + 1]) continue;
+			const from = texel(fx, fz);
+			for (let ch = 0; ch < 3; ch++) out[to + ch] = out[from + ch];
+		}
+	}
+	/**
+	* The light at a point, from a map filled by `computeCellLighting`. `x` and `z`
+	* are in cells (2.5 is the middle of cell 2). Blends the cell's own four
+	* corners only; in a closed door, only those on the point's side of the pane.
+	* Outside the grid gives `[0, 0, 0]`.
+	*/
+	function sampleCellLighting(map, width, height, x, z) {
+		if (!(x >= 0 && z >= 0 && x < width && z < height)) return [
+			0,
+			0,
+			0
+		];
+		const cx = Math.floor(x);
+		const cz = Math.floor(z);
+		let u = x - cx;
+		let v = z - cz;
+		const nw = (2 * cz * 2 * width + 2 * cx) * 4;
+		const sw = nw + 2 * width * 4;
+		const alpha = map[nw + 3];
+		if (alpha === DOOR_NS_ALPHA) v = v < .5 ? 0 : 1;
+		else if (alpha === DOOR_EW_ALPHA) u = u < .5 ? 0 : 1;
+		const at = (ch) => (map[nw + ch] * (1 - u) + map[nw + 4 + ch] * u) * (1 - v) + (map[sw + ch] * (1 - u) + map[sw + 4 + ch] * u) * v;
+		return [
+			at(0),
+			at(1),
+			at(2)
+		];
+	}
+	/**
+	* GLSL: `vec3 cellLightRgb(vec2 uv)` reads the light map at a UV that stays
+	* inside one cell's four texels. Closed doors (see `DOOR_NS_ALPHA`) are read a
+	* second time, snapped to the fragment's side of the pane.
+	* Needs `uCellLight` and `uCellLightGrid`.
+	*/
+	var CELL_LIGHT_GLSL = `
+vec3 cellLightRgb(vec2 uv) {
+  vec4 lit = texture2D(uCellLight, uv);
+  if (lit.a > 0.5) return lit.rgb;
+  vec2 size = 2.0 * uCellLightGrid;
+  vec2 p    = uv * size - 0.5;             // 2 * cell + place in the cell (0..1)
+  vec2 base = 2.0 * floor(p * 0.5 + 0.25);
+  vec2 at   = p - base;
+  if (lit.a > -0.5) at.y = step(0.5, at.y);
+  else              at.x = step(0.5, at.x);
+  return texture2D(uCellLight, (base + at + 0.5) / size).rgb;
+}
+`;
+	//#endregion
 	//#region src/lib/rendering/basicLighting.ts
 	/**
 	* basicLighting.ts
@@ -5378,7 +5564,10 @@
 	*   1. Ambient occlusion (AO) — baked per-face corner values darken geometry
 	*      where walls, floors, and ceilings meet. Intensity is controlled by the
 	*      uAoIntensity uniform (0 = disabled, 1 = maximum darkening). Set via
-	*      ambientOcclusion option on createDungeonRenderer.
+	*      ambientOcclusion option on createDungeonRenderer. With uAoCornerMode = 1
+	*      (ambientOcclusionMode: "corners") the corner values are 0 only at real
+	*      inner corners and the shade is worked out per fragment, fading out over
+	*      half a cell, so flat walls and corridor floors keep full brightness.
 	*
 	*   2. Directional surface lighting — a per-surface brightness multiplier that
 	*      makes depth and orientation readable without dynamic lights:
@@ -5414,7 +5603,8 @@
 	*
 	* Responsibilities (in order):
 	*   1. Clip UV height for partial-height skirt panels (aSurface.z = uvHeightScale).
-	*   2. Select the AO corner value for this vertex from aAoCorners.
+	*   2. Select the AO corner value for this vertex from aAoCorners, and pass all
+	*      four corners and the raw UV through for the per-fragment corner mode.
 	*   3. Rotate the tile UV in 90° steps (aSurface.y = uvRotation).
 	*   4. Map local UV into the atlas rect (aUvRect.xy = origin, aUvRect.zw = size).
 	*   5. Compute cell-relative overlay UV (aCellFace.xy / uDungeonSize).
@@ -5507,6 +5697,11 @@ uniform float uWallLightMax;
 // 0 (default) = always the normal's side (walls; their backs are culled).
 uniform float uLightFromViewSide;
 
+// Placed-light map (cellLighting.ts): the level size in cells and the world
+// size of a cell, to find this vertex's place inside its lit cell.
+uniform vec2  uCellLightGrid;
+uniform float uCellTileSize;
+
 // ── Varyings ──────────────────────────────────────────────────────────────────
 varying vec2  vAtlasUv;     // Final atlas UV after rect mapping + rotation
 varying vec2  vTileOrigin;  // Top-left corner of the atlas tile rect (for clamping)
@@ -5515,6 +5710,8 @@ varying vec2  vLocalUv;     // Local UV within the tile [0,1]² after rotation
 varying vec2  vOverlayUv;   // UV into the overlay lookup texture
 varying float vFogDist;     // Eye-space distance used for linear fog
 varying float vAo;          // Interpolated AO value for this fragment [0,1]
+varying vec4  vAoCorners;   // All four AO corners: tl, tr, bl, br (corner mode)
+varying vec3  vFaceUv;      // Raw face UV (before clip and rotation); .z = 1 on a vertical face
 varying float vFacingLight; // Directional surface brightness multiplier
 varying vec3  vViewPos;     // Eye-space position for scene point light attenuation
 varying float vRowIndex;    // Row index forwarded to fragment for per-row base override
@@ -5522,6 +5719,7 @@ varying float vTileId;      // Base atlas tile ID (palette-band variant lookup)
 varying vec2  vLightUv;     // UV into the palette-band light-level texture
 varying vec4  vTint;        // Per-instance multiply tint (rgb) + strength (a)
 varying float vIsWall;      // 1 for wall/skirt faces (read the G wall level), 0 for floor/ceiling
+varying vec2  vCellLightUv; // UV into the placed-light map, inside the lit cell's own four texels
 #ifdef NORMAL_MAP
 varying vec3 vBumpT; // view-space texture +u axis (after the UV rotation)
 varying vec3 vBumpB; // view-space texture +v axis
@@ -5544,6 +5742,10 @@ void main() {
   else if (uv.x >= 0.5 && uv.y >= 0.5) vAo = aAoCorners.y; // top-right
   else if (uv.x < 0.5 && uv.y <  0.5) vAo = aAoCorners.z; // bottom-left
   else                                  vAo = aAoCorners.w; // bottom-right
+  // Vertical faces are told by the instance's own normal: skirts carry no
+  // aCellFace normal, so vIsWall doesn't cover them.
+  vAoCorners = aAoCorners;
+  vFaceUv    = vec3(uv, abs(normalize((instanceMatrix * vec4(0.0, 0.0, 1.0, 0.0)).xyz).y) < 0.5 ? 1.0 : 0.0);
 
   // ── 3. Rotate UV within the tile (0=0°, 1=90°CCW, 2=180°, 3=270°CCW) ──────
   int iRot = int(floor(aSurface.y + 0.5));
@@ -5605,6 +5807,16 @@ void main() {
   vLightUv = (aCellFace.xy + lightN + 0.5) / uLightGridSize;
   vIsWall  = (aCellFace.z != 0.0 || aCellFace.w != 0.0) ? 1.0 : 0.0;
 
+  // Placed lights read the same open cell. The map holds a 2x2 texel block per
+  // cell; the UV stays between the block's texel centres, so the linear filter
+  // never blends in another cell's light.
+  // A floor step stands on the edge between its own cell and the lower one it is
+  // seen from. Open neighbours have the same light along their shared edge, so
+  // its own cell gives the lower cell's light there.
+  vec2 litCell = aCellFace.xy + lightN;
+  vec2 inCell  = clamp(worldPos.xz / uCellTileSize - litCell, 0.0, 1.0);
+  vCellLightUv = (litCell * 2.0 + 0.5 + inCell) / (2.0 * uCellLightGrid);
+
   // ── 11. Bump tangent frame (NORMAL_MAP only) ───────────────────────────────
   // Every atlas mesh is an InstancedMesh of a unit PlaneGeometry (normal +Z),
   // and makeFaceMatrix composes rotation × scale (w, h, 1), so the matrix
@@ -5634,7 +5846,9 @@ void main() {
 	*      (walls, floors, ceilings separately via uOverlayLookup).
 	*   3. Skirt overlays      — up to 4 additional overlay IDs for skirt/edge panels
 	*      (uSkirtLookup, same RGBA encoding as the surface-painter lookup).
-	*   4. Ambient occlusion   — corner-darkening via vAo × uAoIntensity.
+	*   4. Ambient occlusion   — corner-darkening via vAo × uAoIntensity; with
+	*                            uAoCornerMode = 1, a per-fragment shade from the
+	*                            real inner corners (vAoCorners) instead of vAo.
 	*   5. Directional lighting — surface-orientation brightness via vFacingLight.
 	*   5.2 Bump               — only with NORMAL_MAP defined: a torch raised
 	*                            uBumpLightRise above the camera shades the
@@ -5644,11 +5858,14 @@ void main() {
 	*                            Flat texels and amount 0 give exactly 1.0.
 	*   5.5 Sky light tint     — multiplicative RGB tint (uSkyLightColor); white = no-op.
 	*                            Non-white only on sky-panel faces (outsideLight option).
-	*   6. Fog                 — linear blend to uFogColor over [uFogNear, uFogFar].
+	*   6. Lights              — scene ambient (× uCellAmbient) plus the placed-light
+	*                            map (uCellLight), capped at full brightness, then
+	*                            scene point lights.
+	*   7. Fog                 — linear blend to uFogColor over [uFogNear, uFogFar].
 	*
 	* With PALETTE_BANDS defined, steps 1–3 sample light-level variants of each
 	* tile (looked up per cell from uLightLevel/uVariantLookup), overlays use a
-	* binary alpha test, and steps 4–6 are replaced by a flat output: the variant
+	* binary alpha test, and steps 4–7 are replaced by a flat output: the variant
 	* colour, or uFogColor for cells past the last band.
 	*/
 	var BASIC_ATLAS_FRAG = `
@@ -5670,6 +5887,9 @@ uniform float uFogFar;
 //   1   = fully-occluded corners go black.
 // Applied as: color *= mix(1 - uAoIntensity, 1.0, vAo)
 uniform float uAoIntensity;
+// 0 = soft: the interpolated vAo. 1 = corners: only real inner corners darken,
+// worked out per fragment from vAoCorners.
+uniform float uAoCornerMode;
 
 // Sky / outside light color tint applied at step 5.5.
 // Non-white only when outsideLight.color is set by the caller.
@@ -5683,6 +5903,13 @@ uniform sampler2D uCeilHeightLookup;
 // 0.0 = apply uSkyLightColor unconditionally (sky panels — always tinted).
 // 1.0 = gate by uCeilHeightLookup: only tint cells where ceilHeight ≈ 0 (open sky).
 uniform float uSkyFromLookup;
+
+// Placed lights: 2W×2H map of the light at each open cell's corners
+// (cellLighting.ts), and the scale on the scene's ambient light. The defaults,
+// a 1×1 zero texture and 1.0, change nothing.
+uniform sampler2D uCellLight;
+uniform vec2      uCellLightGrid;
+uniform float     uCellAmbient;
 
 // ── Surface-painter overlay system ───────────────────────────────────────────
 // Each grid cell can have up to 4 atlas tile IDs composited over the base tile.
@@ -5728,6 +5955,8 @@ varying vec2  vLocalUv;     // Local UV within the tile [0,1]² after rotation
 varying vec2  vOverlayUv;   // UV into the overlay / skirt lookup textures
 varying float vFogDist;     // Eye-space distance for fog
 varying float vAo;          // Interpolated AO corner value [0,1]
+varying vec4  vAoCorners;   // All four AO corners: tl, tr, bl, br (corner mode)
+varying vec3  vFaceUv;      // Raw face UV; .z = 1 on a vertical face
 varying float vFacingLight; // Directional surface brightness multiplier
 varying vec3  vViewPos;     // Eye-space position for scene point light attenuation
 varying float vRowIndex;    // Row index for per-row base override lookup
@@ -5735,6 +5964,7 @@ varying float vTileId;      // Base atlas tile ID (-1 = unknown)
 varying vec2  vLightUv;     // UV into uLightLevel for this face's lit cell
 varying vec4  vTint;        // Per-instance multiply tint rgb + strength (0 = none)
 varying float vIsWall;      // 1 = wall/skirt face (use G wall level), 0 = floor/ceiling
+varying vec2  vCellLightUv; // UV into uCellLight for this face's lit cell
 
 #ifdef NORMAL_MAP
 // ── Normal-mapped bump lighting (only when NORMAL_MAP is defined) ────────────
@@ -5782,6 +6012,7 @@ vec3 compositeOverlay(vec3 base, vec4 oc) {
 #endif
 }
 
+${CELL_LIGHT_GLSL}
 // Look up tile ID's UV rect from the 1D tileUvLookup and return the atlas UV
 // at vLocalUv within that rect (clamped half a texel inside it).
 vec2 overlayTileUv(float id) {
@@ -5898,7 +6129,23 @@ void main() {
   // vAo=1 (open corner) → multiplier = 1.0 (no change).
   // vAo=0 (fully boxed corner) → multiplier = (1 - uAoIntensity).
   // At uAoIntensity=0 the term is always 1.0; the pass costs a single multiply.
-  color.rgb *= mix(1.0 - uAoIntensity, 1.0, vAo);
+  //
+  // Corner mode: each dark corner fades out over half a cell. Per fragment,
+  // because interpolating corner values per vertex shades a quad's two
+  // triangles unevenly and darkens all of a wall with a corner at both ends.
+  float ao = vAo;
+  if (uAoCornerMode > 0.5) {
+    float l = clamp(1.0 - 2.0 * vFaceUv.x, 0.0, 1.0);
+    float r = clamp(2.0 * vFaceUv.x - 1.0, 0.0, 1.0);
+    float b = clamp(1.0 - 2.0 * vFaceUv.y, 0.0, 1.0);
+    float t = clamp(2.0 * vFaceUv.y - 1.0, 0.0, 1.0);
+    vec4 dark = 1.0 - vAoCorners; // tl, tr, bl, br
+    float occ = vFaceUv.z > 0.5
+      ? dark.x * l + dark.y * r
+      : dark.x * l * t + dark.y * r * t + dark.z * l * b + dark.w * r * b;
+    ao = 1.0 - occ;
+  }
+  color.rgb *= mix(1.0 - uAoIntensity, 1.0, ao);
 
   // ── 5. Directional surface lighting ───────────────────────────────────────
   // vFacingLight is computed per-vertex in the vertex shader and interpolated:
@@ -5959,7 +6206,10 @@ void main() {
   // To use dynamic lighting: lower/remove the ambient, add THREE.PointLight objects
   // to renderer.scene. Attach a PointLight to renderer.camera for a player torch.
   {
-    vec3 lightAccum = ambientLightColor;
+    // Placed lights fill in the darkness: the ambient plus the map is capped at
+    // full brightness. Scene point lights add on top, without a cap.
+    vec3 lightAccum = ambientLightColor * uCellAmbient;
+    lightAccum = min(lightAccum + cellLightRgb(vCellLightUv), max(ambientLightColor, vec3(1.0)));
     #if NUM_POINT_LIGHTS > 0
       for (int i = 0; i < NUM_POINT_LIGHTS; i++) {
         vec3  lVec  = pointLights[i].position - vViewPos;
@@ -5998,6 +6248,7 @@ void main() {
 			uFogNear: { value: params.fogNear },
 			uFogFar: { value: params.fogFar },
 			uAoIntensity: { value: params.aoIntensity ?? 0 },
+			uAoCornerMode: { value: params.aoCornerMode ? 1 : 0 },
 			uCamDir: { value: params.camDir ?? new three.Vector2(0, -1) },
 			uSurfaceLight: { value: params.surfaceLight ?? 1 },
 			uWallLightMin: { value: params.wallLightMin ?? .9 },
@@ -6018,7 +6269,11 @@ void main() {
 			uLightFromViewSide: { value: params.lightFromViewSide ? 1 : 0 },
 			uNormalAtlas: { value: params.normalAtlas ?? makeFlatNormalTex() },
 			uBumpAmount: { value: params.bumpAmount ?? 1 },
-			uBumpLightRise: { value: params.bumpLightRise ?? 0 }
+			uBumpLightRise: { value: params.bumpLightRise ?? 0 },
+			uCellLight: { value: params.cellLight ?? defaultTex },
+			uCellLightGrid: { value: params.cellLightGrid ?? new three.Vector2(1, 1) },
+			uCellTileSize: { value: params.cellTileSize ?? 1 },
+			uCellAmbient: { value: params.cellAmbient ?? 1 }
 		};
 	}
 	/**
@@ -6541,6 +6796,8 @@ uniform vec2 uPadScale;
 uniform vec2 uTexel;
 // Effect clock, seconds.
 uniform float uFxTime;
+// Placed lights: ambient plus lights where the sprite stands (1,1,1 = fully lit).
+uniform vec3 uCellLightRgb;
 
 varying vec2 vUv;
 varying float vFogDist;
@@ -6589,7 +6846,7 @@ void main() {
     return;
   }
 
-  vec3 lightAccum = ambientLightColor;
+  vec3 lightAccum = ambientLightColor * uCellLightRgb;
   #if NUM_POINT_LIGHTS > 0
     for (int i = 0; i < NUM_POINT_LIGHTS; i++) {
       vec3 lVec = pointLights[i].position - vViewPos;
@@ -6836,7 +7093,8 @@ void main() {
 				uTintStrength: { value: 0 },
 				uPadScale: { value: new three.Vector2(1, 1) },
 				uTexel: { value: new three.Vector2(1 / 64, 1 / 64) },
-				uFxTime: { value: 0 }
+				uFxTime: { value: 0 },
+				uCellLightRgb: { value: new three.Vector3(1, 1, 1) }
 			};
 			const mat = makeLayerMaterial(three.UniformsUtils.merge([three.UniformsLib.lights, appUniforms]), []);
 			const geo = new three.PlaneGeometry(1, 1);
@@ -6880,6 +7138,7 @@ void main() {
 				const rawLevel = palette?.levelAt(Math.round(ent.x), Math.round(ent.z)) ?? null;
 				const level = rawLevel === null ? null : spriteMap.emissive ? 0 : rawLevel;
 				const levelCount = palette?.levelCount() ?? 1;
+				const cellLight = palette?.lightAt?.(ent.x + .5, ent.z + .5);
 				const { stages, signature } = resolveBillboardEffects(placement?.effects);
 				if (signature !== fxSignature) {
 					fxSignature = signature;
@@ -6908,6 +7167,7 @@ void main() {
 					layerMat.uniforms.uOpacity.value = override?.opacity ?? entry.baseLayer.opacity ?? 1;
 					layerMat.uniforms.uTint.value.set(tintRgb?.[0] ?? 1, tintRgb?.[1] ?? 1, tintRgb?.[2] ?? 1);
 					layerMat.uniforms.uTintStrength.value = tintStrength;
+					if (cellLight) layerMat.uniforms.uCellLightRgb.value.fromArray(cellLight);
 					layerMat.uniforms.uFxTime.value = fxTime;
 					writeStageUniforms(layerMat.uniforms, stages);
 					const pxW = rect.w * atlasW > 0 ? rect.w * atlasW : spriteMap.frameSize.w;
@@ -7731,6 +7991,69 @@ void main() {
 			1
 		];
 	}
+	/**
+	* Per-corner values for `ambientOcclusionMode: "corners"`, returned as
+	* [tl, tr, bl, br] in the same face-local UV order as `computeFaceAO`. Each is
+	* exactly 0 (a real inner corner, where two walls meet) or 1 (anything else),
+	* so flat walls, corridor floors and outward corners stay fully lit.
+	*
+	* Floors and ceilings: 0 where both side neighbours at that corner are solid;
+	* the diagonal cell is ignored. Walls: 0 down the whole side whose neighbour
+	* cell along the wall is solid. `(cx, cz)` is the open cell the face is seen
+	* from. Pure; no THREE dependency.
+	*/
+	function computeFaceCorners(isSol, cx, cz, dir) {
+		const n = isSol;
+		const both = (a, b) => a && b ? 0 : 1;
+		const side = (l, r) => {
+			const L = l ? 0 : 1;
+			const R = r ? 0 : 1;
+			return [
+				L,
+				R,
+				L,
+				R
+			];
+		};
+		if (dir === "floor" || dir === "ceil") {
+			const w = n(cx - 1, cz);
+			const e = n(cx + 1, cz);
+			const no = n(cx, cz - 1);
+			const so = n(cx, cz + 1);
+			return dir === "floor" ? [
+				both(w, no),
+				both(e, no),
+				both(w, so),
+				both(e, so)
+			] : [
+				both(w, so),
+				both(e, so),
+				both(w, no),
+				both(e, no)
+			];
+		}
+		if (dir === "north") return side(n(cx - 1, cz), n(cx + 1, cz));
+		if (dir === "south") return side(n(cx + 1, cz), n(cx - 1, cz));
+		if (dir === "west") return side(n(cx, cz + 1), n(cx, cz - 1));
+		if (dir === "east") return side(n(cx, cz - 1), n(cx, cz + 1));
+		return [
+			1,
+			1,
+			1,
+			1
+		];
+	}
+	/**
+	* `computeFaceCorners` for a floor-step panel on the `dir` side of `(cx, cz)`.
+	* The panel is seen from the lower neighbour on that side, where it is the wall
+	* facing back to `(cx, cz)`, so the corners are that cell's.
+	*/
+	function computeFloorSkirtCorners(isSol, cx, cz, dir) {
+		if (dir === "north") return computeFaceCorners(isSol, cx, cz - 1, "south");
+		if (dir === "south") return computeFaceCorners(isSol, cx, cz + 1, "north");
+		if (dir === "west") return computeFaceCorners(isSol, cx - 1, cz, "east");
+		return computeFaceCorners(isSol, cx + 1, cz, "west");
+	}
 	function makeFaceMatrix(x, y, z, rx, ry, rz, w, h) {
 		return new three.Matrix4().compose(new three.Vector3(x, y, z), new three.Quaternion().setFromEuler(new three.Euler(rx, ry, rz)), new three.Vector3(w, h, 1));
 	}
@@ -7989,6 +8312,11 @@ void main() {
 	}
 	//#endregion
 	//#region src/lib/rendering/doorRenderer.ts
+	/** True for a door you pass going north or south, false for one you pass going east or west. */
+	function doorFacesZ(yaw) {
+		const normalized = (yaw % Math.PI + Math.PI) % Math.PI;
+		return normalized < Math.PI / 4 || normalized > Math.PI * 3 / 4;
+	}
 	/**
 	* Which two wall-style directions a door's frames face, derived from `yaw`.
 	* By convention side A is the lower-coordinate neighbour (north/west) and
@@ -7996,8 +8324,7 @@ void main() {
 	* `frameTile`/`frameTileBack` map to A/B in that order.
 	*/
 	function axisDirs(yaw) {
-		const normalized = (yaw % Math.PI + Math.PI) % Math.PI;
-		return normalized < Math.PI / 4 || normalized > Math.PI * 3 / 4 ? {
+		return doorFacesZ(yaw) ? {
 			a: "north",
 			b: "south"
 		} : {
@@ -8060,7 +8387,7 @@ void main() {
 	var FRAME_DEPTH_OFFSET = .1;
 	/** Build the renderable meshes for one door and return its control handle. */
 	function createDoorMesh(door, deps) {
-		const { scene, tileSize, floor, doorHeight, packedAtlas, resolver, isSolid } = deps;
+		const { scene, tileSize, floor, doorHeight, packedAtlas, resolver, isSolid, faceAO = computeFaceAO } = deps;
 		const wallMidY = floor + doorHeight / 2;
 		const { a: dirA, b: dirB } = axisDirs(door.yaw);
 		const boundaryA = boundaryFor(dirA, door.x, door.z, tileSize);
@@ -8070,8 +8397,8 @@ void main() {
 		const frameMatrices = [makeFaceMatrix(centerX + boundaryA.nx * FRAME_DEPTH_OFFSET, wallMidY, centerZ + boundaryA.nz * FRAME_DEPTH_OFFSET, 0, boundaryA.ry, 0, tileSize, doorHeight), makeFaceMatrix(centerX + boundaryB.nx * FRAME_DEPTH_OFFSET, wallMidY, centerZ + boundaryB.nz * FRAME_DEPTH_OFFSET, 0, boundaryB.ry, 0, tileSize, doorHeight)];
 		const frameUvRects = [tileUvRect(door.visual.frameTile, packedAtlas, resolver), tileUvRect(door.visual.frameTileBack ?? door.visual.frameTile, packedAtlas, resolver)];
 		const frameAo = new Float32Array(8);
-		frameAo.set(computeFaceAO(isSolid, door.x, door.z, dirA), 0);
-		frameAo.set(computeFaceAO(isSolid, door.x, door.z, dirB), 4);
+		frameAo.set(faceAO(isSolid, door.x, door.z, dirA), 0);
+		frameAo.set(faceAO(isSolid, door.x, door.z, dirB), 4);
 		const frameCellX = new Float32Array([door.x, door.x]);
 		const frameCellZ = new Float32Array([door.z, door.z]);
 		const frameNormals = new Float32Array([
@@ -8253,7 +8580,9 @@ void main() {
 		const packedAtlas = options.packedAtlas;
 		const resolver = options.tileNameResolver;
 		let aoIntensity = options.ambientOcclusion === true ? .75 : typeof options.ambientOcclusion === "number" ? Math.max(0, Math.min(1, options.ambientOcclusion)) : 0;
-		const aoEnabled = aoIntensity > 0;
+		const aoMode = options.ambientOcclusionMode ?? "soft";
+		const aoEnabled = aoIntensity > 0 || aoMode === "corners" && options.ambientOcclusion !== void 0 && options.ambientOcclusion !== false;
+		const faceAO = aoMode === "corners" ? computeFaceCorners : computeFaceAO;
 		const sl = options.surfaceLighting ?? {};
 		const floorLight = sl.floor ?? .85;
 		const ceilLight = sl.ceiling ?? .95;
@@ -8399,6 +8728,78 @@ void main() {
 		const flatNormalTex = makeFlatNormalTex();
 		let bumpAmount = sanitizeBump(options.bumpAmount ?? 1);
 		const bumpLightRise = options.bumpLightRise ?? tileSize * .5;
+		const noCellLightTex = new three.DataTexture(new Uint8Array(4), 1, 1, three.RGBAFormat);
+		noCellLightTex.needsUpdate = true;
+		const cellLightUniforms = {
+			uCellLight: { value: noCellLightTex },
+			uCellLightGrid: { value: new three.Vector2(1, 1) },
+			uCellTileSize: { value: tileSize },
+			uCellAmbient: { value: 1 }
+		};
+		let cellAmbient = 1;
+		let cellLights = [];
+		let cellLightsChanged = false;
+		let cellLightMap = null;
+		let cellLightTex = null;
+		let cellLightKinds = [];
+		/** Solid cells and closed doors, row by row. */
+		function readCellLightKinds(width, height) {
+			const isSolid = makeIsSolid();
+			const kinds = [];
+			for (let z = 0; z < height; z++) for (let x = 0; x < width; x++) kinds.push(isSolid(x, z) ? "solid" : "open");
+			for (const d of game.dungeon.doors.list) {
+				if (d.open || d.x < 0 || d.z < 0 || d.x >= width || d.z >= height) continue;
+				const i = d.z * width + d.x;
+				if (kinds[i] === "open") kinds[i] = doorFacesZ(d.yaw) ? "doorNS" : "doorEW";
+			}
+			return kinds;
+		}
+		/**
+		* Recompute and upload the light map. Does nothing when the lights, the
+		* solid cells and the doors are as they were last time. Off in
+		* 'paletteBands' mode.
+		*/
+		function refreshCellLighting() {
+			const outputs = game.dungeon.outputs;
+			const off = lightingMode === "paletteBands";
+			cellLightUniforms.uCellAmbient.value = off ? 1 : cellAmbient;
+			if (off || !outputs || cellLights.length === 0) {
+				cellLightMap = null;
+				cellLightUniforms.uCellLight.value = noCellLightTex;
+				return;
+			}
+			const { width, height } = outputs;
+			const kinds = readCellLightKinds(width, height);
+			const grid = cellLightUniforms.uCellLightGrid.value;
+			if (cellLightMap && !cellLightsChanged && grid.x === width && grid.y === height && kinds.every((k, i) => k === cellLightKinds[i])) return;
+			cellLightKinds = kinds;
+			cellLightsChanged = false;
+			const size = width * height * 16;
+			if (cellLightMap?.length !== size) cellLightMap = new Float32Array(size);
+			computeCellLighting(cellLightMap, width, height, cellLights, (x, z) => kinds[z * width + x]);
+			if (cellLightTex?.image.width !== width * 2 || cellLightTex.image.height !== height * 2) {
+				cellLightTex?.dispose();
+				cellLightTex = new three.DataTexture(new Uint16Array(size), width * 2, height * 2, three.RGBAFormat, three.HalfFloatType);
+				cellLightTex.magFilter = three.LinearFilter;
+				cellLightTex.minFilter = three.LinearFilter;
+				cellLightTex.colorSpace = three.NoColorSpace;
+			}
+			const half = cellLightTex.image.data;
+			for (let i = 0; i < size; i++) half[i] = three.DataUtils.toHalfFloat(cellLightMap[i]);
+			cellLightTex.needsUpdate = true;
+			cellLightUniforms.uCellLight.value = cellLightTex;
+			grid.set(width, height);
+		}
+		/** The light at a point in cells, per channel 0..1: ambient plus placed lights, capped. */
+		function cellLightAt(x, z) {
+			const ambient = cellLightUniforms.uCellAmbient.value;
+			const grid = cellLightUniforms.uCellLightGrid.value;
+			return (cellLightMap ? sampleCellLighting(cellLightMap, grid.x, grid.y, x, z) : [
+				0,
+				0,
+				0
+			]).map((v) => Math.min(1, ambient + v));
+		}
 		/** Toggle the NORMAL_MAP define and push bump uniforms into one atlas material. */
 		function applyNormalsToMaterial(mat) {
 			const want = normalTex !== null;
@@ -8513,6 +8914,7 @@ void main() {
 			return lightGrid.levels[z * lightW + x] ?? paletteCfg.bands.length;
 		}
 		const billboardPalette = {
+			lightAt: cellLightAt,
 			levelAt: paletteLevelAt,
 			levelCount: () => paletteCfg.bands.length,
 			variant: (id, level) => variantFor(variantTable, tileUvCount, id, level)
@@ -8719,6 +9121,7 @@ void main() {
 					overlayLookup: overlayFloor.tex,
 					dungeonSize: new three.Vector2(1, 1),
 					aoIntensity,
+					aoCornerMode: aoMode === "corners",
 					surfaceLight,
 					wallLightMin,
 					wallLightMax,
@@ -8728,6 +9131,7 @@ void main() {
 				})]),
 				side: three.FrontSide
 			});
+			Object.assign(mat.uniforms, cellLightUniforms);
 			atlasMaterials.push(mat);
 			applyPaletteToMaterial(mat);
 			applyNormalsToMaterial(mat);
@@ -8833,7 +9237,7 @@ void main() {
 				cellXs.push(behind ? faceCx - normalX : faceCx);
 				cellZs.push(behind ? faceCz - normalZ : faceCz);
 				if (aoEnabled && aoDir) {
-					const v = computeFaceAO(isSolid, faceCx, faceCz, aoDir);
+					const v = faceAO(isSolid, faceCx, faceCz, aoDir);
 					aoCornerArr.push(v[0], v[1], v[2], v[3]);
 				} else aoCornerArr.push(1, 1, 1, 1);
 				faceNormals.push(normalX, normalZ);
@@ -8915,6 +9319,7 @@ void main() {
 			if (!outputs) return;
 			dungeonBuilt = true;
 			rotationRebuildQueued = false;
+			refreshCellLighting();
 			const ceilHeightTex = outputs.textures.ceilingHeightOffset;
 			if (ceilHeightTex) {
 				for (const mat of [
@@ -9045,8 +9450,8 @@ void main() {
 						cz
 					});
 					if (aoEnabled) {
-						const v = computeFaceAO(isSolid, cx, cz, "floor");
-						if (openSkyLighting > 0) {
+						const v = faceAO(isSolid, cx, cz, "floor");
+						if (openSkyLighting > 0 && aoMode === "soft") {
 							const adj = !isOpenSky && (isOpenSkyCeil(cx, cz - 1) || isOpenSkyCeil(cx, cz + 1) || isOpenSkyCeil(cx - 1, cz) || isOpenSkyCeil(cx + 1, cz));
 							const boost = isOpenSky ? openSkyLighting : adj ? openSkyLighting * .5 : 0;
 							if (boost > 0) {
@@ -9068,7 +9473,7 @@ void main() {
 						cz
 					});
 					if (aoEnabled) {
-						const v = computeFaceAO(isSolid, cx, cz, "ceil");
+						const v = faceAO(isSolid, cx, cz, "ceil");
 						ceilsAo.push(v[0], v[1], v[2], v[3]);
 					}
 				}
@@ -9085,7 +9490,7 @@ void main() {
 						cz: cz - 1
 					});
 					if (aoEnabled) {
-						const v = computeFaceAO(isSolid, cx, cz, "north");
+						const v = faceAO(isSolid, cx, cz, "north");
 						wallsAo.push(v[0], v[1], v[2], v[3]);
 					}
 				}
@@ -9102,7 +9507,7 @@ void main() {
 						cz: cz + 1
 					});
 					if (aoEnabled) {
-						const v = computeFaceAO(isSolid, cx, cz, "south");
+						const v = faceAO(isSolid, cx, cz, "south");
 						wallsAo.push(v[0], v[1], v[2], v[3]);
 					}
 				}
@@ -9119,7 +9524,7 @@ void main() {
 						cz
 					});
 					if (aoEnabled) {
-						const v = computeFaceAO(isSolid, cx, cz, "west");
+						const v = faceAO(isSolid, cx, cz, "west");
 						wallsAo.push(v[0], v[1], v[2], v[3]);
 					}
 				}
@@ -9136,7 +9541,7 @@ void main() {
 						cz
 					});
 					if (aoEnabled) {
-						const v = computeFaceAO(isSolid, cx, cz, "east");
+						const v = faceAO(isSolid, cx, cz, "east");
 						wallsAo.push(v[0], v[1], v[2], v[3]);
 					}
 				}
@@ -9148,7 +9553,7 @@ void main() {
 						const stepH = currentFloorY - neighborFloorY;
 						const fullPanels = Math.floor(stepH / tileSize);
 						const rem = stepH - fullPanels * tileSize;
-						const ao = aoEnabled ? computeFaceAO(isSolid, cx, cz, dir) : null;
+						const ao = !aoEnabled ? null : aoMode === "corners" ? computeFloorSkirtCorners(isSolid, cx, cz, dir) : computeFaceAO(isSolid, cx, cz, dir);
 						for (let i = 0; i < fullPanels; i++) {
 							const midY = neighborFloorY + i * tileSize + tileSize / 2;
 							floorEdges.push(makeFaceMatrix(mx, midY, mz, 0, ry, 0, tileSize, tileSize));
@@ -9189,7 +9594,7 @@ void main() {
 						const s = spec(wallTiles, dir, wallId);
 						const fullPanels = Math.floor(gapH / tileSize);
 						const rem = gapH - fullPanels * tileSize;
-						const ao = aoEnabled ? computeFaceAO(isSolid, cx, cz, dir) : null;
+						const ao = aoEnabled ? faceAO(isSolid, cx, cz, dir) : null;
 						for (let i = 0; i < fullPanels; i++) {
 							const midY = i * tileSize + tileSize / 2;
 							floorWallSkirtEdges.push(makeFaceMatrix(mx, floor + tileSize + midY, mz, 0, ry, 0, tileSize, tileSize));
@@ -9256,7 +9661,7 @@ void main() {
 						const h = (ncVal - ceilVal) * offsetStep;
 						const fullPanels = Math.floor(h / tileSize);
 						const rem = h - fullPanels * tileSize;
-						const ao = aoEnabled ? computeFaceAO(isSolid, cx, cz, dir) : null;
+						const ao = aoEnabled ? faceAO(isSolid, cx, cz, dir) : null;
 						for (let i = 0; i < fullPanels; i++) {
 							const midY = yCurrent - i * tileSize - tileSize / 2;
 							ceilEdges.push(makeFaceMatrix(mx, midY, mz, 0, ry, 0, -tileSize, tileSize));
@@ -9515,6 +9920,7 @@ void main() {
 					packedAtlas,
 					resolver,
 					isSolid: isSolidForDoors,
+					faceAO,
 					createFrameMaterial: () => makeAtlasMaterial(-1),
 					createPaneMaterial: () => makeAtlasMaterialDoubleSide(-1, true)
 				}));
@@ -9986,6 +10392,7 @@ void main() {
 		}
 		game.events.on("cell-paint", onCellPaint);
 		game.events.on("cell-solid-changed", onCellSolidChanged);
+		game.events.on("door-state", refreshCellLighting);
 		function internalAddLayer(spec) {
 			const holder = { mesh: null };
 			if (dungeonBuilt) {
@@ -10097,6 +10504,7 @@ void main() {
 			},
 			setDoors(doors) {
 				syncDoors(doors);
+				refreshCellLighting();
 			},
 			worldToScreen(gridX, gridZ, worldY) {
 				const wx = (gridX + .5) * tileSize;
@@ -10297,6 +10705,7 @@ void main() {
 				lightingMode = mode;
 				syncPaletteMaterials();
 				recomputeLightLevels();
+				refreshCellLighting();
 			},
 			setPaletteBands(opts) {
 				paletteOpts = {
@@ -10337,6 +10746,22 @@ void main() {
 			getBumpAmount() {
 				return bumpAmount;
 			},
+			setCellLighting(opts) {
+				const ambient = opts?.ambient;
+				cellAmbient = typeof ambient === "number" && Number.isFinite(ambient) ? Math.max(0, Math.min(1, ambient)) : 1;
+				const next = (opts?.lights ?? []).map((l) => ({
+					...l,
+					color: [...l.color]
+				}));
+				const same = (a, b) => !!b && a.x === b.x && a.z === b.z && a.brightness === b.brightness && a.radius === b.radius && a.color.every((c, k) => c === b.color[k]);
+				if (next.length !== cellLights.length || !next.every((l, i) => same(l, cellLights[i]))) {
+					cellLights = next;
+					cellLightsChanged = true;
+				}
+				refreshCellLighting();
+			},
+			cellLightAt,
+			cellLightUniforms,
 			validatePalette(palette) {
 				renderFrame(false);
 				const gl = glRenderer.getContext();
@@ -10358,6 +10783,7 @@ void main() {
 				game.events.off("turn", onTurn);
 				game.events.off("cell-paint", onCellPaint);
 				game.events.off("cell-solid-changed", onCellSolidChanged);
+				game.events.off("door-state", refreshCellLighting);
 				game.animations.off("move", onEntityMove);
 				entityMoveAnimMap.clear();
 				idleCallbacks.clear();
@@ -10378,6 +10804,8 @@ void main() {
 				tileUvLookupTex?.dispose();
 				variantTex?.dispose();
 				lightGrid.tex.dispose();
+				cellLightTex?.dispose();
+				noCellLightTex.dispose();
 				if (overlayFloor !== defSurf) overlayFloor.tex.dispose();
 				if (overlayWall !== defSurf) overlayWall.tex.dispose();
 				if (overlayCeil !== defSurf) overlayCeil.tex.dispose();
@@ -11411,7 +11839,7 @@ void main() {
 	*/
 	function exportDungeonMap(dungeon, options) {
 		return {
-			version: "1.0.31",
+			version: "1.0.32",
 			exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...options.meta !== void 0 ? { meta: options.meta } : {},
 			generatorOptions: options.generatorOptions,
@@ -12499,8 +12927,13 @@ attribute float aFoam;
 attribute vec3 aFoamColor;
 // Sheets: ms per tile of downward scroll; 0 = still.
 attribute float aScroll;
+// The grid cell the quad belongs to.
+attribute vec2 aCell;
 
 uniform float uTime;
+// The renderer's placed-light map (see cellLighting.ts).
+uniform vec2  uCellLightGrid;
+uniform float uCellTileSize;
 
 varying vec2 vUv;
 varying vec3 vColor;
@@ -12514,6 +12947,7 @@ varying vec4 vFoamRect;
 varying float vFoam;
 varying vec3 vFoamColor;
 varying float vScrollOffset;
+varying vec2 vCellLightUv;
 
 void main() {
   vUv = uv;
@@ -12527,6 +12961,10 @@ void main() {
   vFoamColor = aFoamColor;
   // Constant over a quad, so it is worked out here at full precision.
   vScrollOffset = aScroll > 0.0 ? fract(uTime / aScroll) : 0.0;
+  // Inside the owning cell's own four texels, so a side on a cell edge is lit
+  // from its own cell and no light bleeds in from the next one.
+  vec2 inCell = clamp((modelMatrix * vec4(position, 1.0)).xz / uCellTileSize - aCell, 0.0, 1.0);
+  vCellLightUv = (aCell * 2.0 + 0.5 + inCell) / (2.0 * uCellLightGrid);
   vec4 eyePos = modelViewMatrix * vec4(position, 1.0);
   vViewPos = eyePos.xyz;
   vFogDist = length(eyePos.xyz);
@@ -12545,6 +12983,10 @@ uniform float uFogNear;
 uniform float uFogFar;
 // Marker for headless shader checks: the voxel fluid surface.
 uniform float uVoxelShade;
+// Placed lights: the light map and the scale on the scene's ambient light.
+uniform sampler2D uCellLight;
+uniform vec2 uCellLightGrid;
+uniform float uCellAmbient;
 
 varying vec2 vUv;
 varying vec3 vColor;
@@ -12558,7 +13000,8 @@ varying vec4 vFoamRect;
 varying float vFoam;
 varying vec3 vFoamColor;
 varying float vScrollOffset;
-
+varying vec2 vCellLightUv;
+${CELL_LIGHT_GLSL}
 void main() {
   if (vKind < -0.5) discard;
   vec3 color;
@@ -12604,7 +13047,8 @@ void main() {
   if (alpha <= 0.0) discard;
   color *= uSurfaceLight * uVoxelShade;
   {
-    vec3 lightAccum = ambientLightColor;
+    vec3 lightAccum = ambientLightColor * uCellAmbient;
+    lightAccum = min(lightAccum + cellLightRgb(vCellLightUv), max(ambientLightColor, vec3(1.0)));
     #if NUM_POINT_LIGHTS > 0
       for (int i = 0; i < NUM_POINT_LIGHTS; i++) {
         vec3  lVec  = pointLights[i].position - vViewPos;
@@ -12810,6 +13254,7 @@ void main() {
 		const foams = new Float32Array(quadCount * 4);
 		const foamColors = new Float32Array(quadCount * 4 * 3).fill(1);
 		const scrolls = new Float32Array(quadCount * 4);
+		const cellXZ = new Float32Array(quadCount * 4 * 2);
 		const indices = new Uint32Array(quadCount * 6);
 		for (let q = 0; q < quadCount; q++) {
 			const v = q * 4;
@@ -12858,6 +13303,11 @@ void main() {
 				0,
 				z1
 			], c * 5 * 12);
+			for (const [q, n] of [
+				[c * 5, 5],
+				[SHEET0 + c * 4, 4],
+				[POUR0 + c * 2, 2]
+			]) for (let v = q * 4; v < (q + n) * 4; v++) cellXZ.set([x, z], v * 2);
 			locals.set([
 				0,
 				1,
@@ -12892,6 +13342,7 @@ void main() {
 		geometry.setAttribute("aFoam", foamAttr);
 		geometry.setAttribute("aFoamColor", foamColorAttr);
 		geometry.setAttribute("aScroll", scrollAttr);
+		geometry.setAttribute("aCell", new three.BufferAttribute(cellXZ, 2));
 		geometry.setIndex(new three.BufferAttribute(indices, 1));
 		geometry.boundingSphere = new three.Sphere(new three.Vector3(width * tileSize / 2, 0, height * tileSize / 2), Math.hypot(width * tileSize, height * tileSize, worldUnitsPerStep * 64));
 		const fogColor = new three.Color(options.fogColor ?? 0);
@@ -12911,6 +13362,7 @@ void main() {
 			lights: true,
 			uniforms: {
 				...three.UniformsUtils.clone(three.UniformsLib.lights),
+				...renderer.cellLightUniforms,
 				...ownUniforms
 			},
 			transparent: true,
@@ -13548,7 +14000,9 @@ void main() {
 	exports.ceilingTopY = ceilingTopY;
 	exports.clampPaletteTolerance = clampPaletteTolerance;
 	exports.colliderFlagsFromSolid = colliderFlagsFromSolid;
+	exports.computeCellLighting = computeCellLighting;
 	exports.computeDoorProgress = computeDoorProgress;
+	exports.computeFaceCorners = computeFaceCorners;
 	exports.computeLightLevels = computeLightLevels;
 	exports.createDoorMesh = createDoorMesh;
 	exports.createDungeonRenderer = createDungeonRenderer;
@@ -13606,6 +14060,7 @@ void main() {
 	exports.resolvePaletteBands = resolvePaletteBands;
 	exports.resolveSprite = resolveSprite;
 	exports.resolveTheme = resolveTheme;
+	exports.sampleCellLighting = sampleCellLighting;
 	exports.setCeilSkirtTiles = setCeilSkirtTiles;
 	exports.setCeilingHeightOffset = setCeilingHeightOffset;
 	exports.setCeilingPanelCount = setCeilingPanelCount;
