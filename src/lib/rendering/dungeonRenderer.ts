@@ -94,6 +94,7 @@ import {
 import type { DoorRecord } from "../dungeon/doors";
 import { createDoorMesh, doorFacesZ } from "./doorRenderer";
 import type { DoorHandle } from "./doorRenderer";
+import { buildMipLevel } from "./mipLevels";
 import { computeEntityMovePosition } from "../entities/moveAnim";
 import type { EntityMoveAnimState } from "../entities/moveAnim";
 import { resolveEasing } from "../animations/easing";
@@ -443,6 +444,16 @@ export type DungeonRendererOptions = {
    * direction. Default `tileSize * 0.5`.
    */
   bumpLightRise?: number;
+  /**
+   * Sample walls, floors, ceilings, doors and layers (and their normals) from
+   * two smaller averaged levels at distance, blended between texels and
+   * levels, with up to 4 samples along the squashed direction of a surface:
+   * less shimmer, softer distant detail, in-between colours (so not for
+   * `lightingMode: 'paletteBands'`). Near texels stay nearest. Billboards and
+   * fluid are unaffected. Requires `packedAtlas`. Default: false. Change at
+   * runtime with `setMipmaps()`.
+   */
+  mipmaps?: boolean;
   /**
    * Clock for billboard effect stacks (`ObjectPlacement.effects`), in
    * milliseconds; exposed to effect GLSL as `$time` seconds. Read once per
@@ -875,6 +886,14 @@ export type DungeonRenderer = {
   /** The bump amount in effect (after clamping). */
   getBumpAmount(): number;
   /**
+   * Turn the smaller texture levels on or off (see
+   * `DungeonRendererOptions.mipmaps`). Takes effect on the next frame; the
+   * surface shaders recompile, no geometry rebuild.
+   */
+  setMipmaps(on: boolean): void;
+  /** Whether the smaller texture levels are on. */
+  getMipmaps(): boolean;
+  /**
    * Placed lights for shaded lighting. `ambient` (0..1, default 1) scales the
    * scene's ambient light; `lights` then fill in the darkness, up to full
    * brightness per channel, so at ambient 1 they show nothing. Solid cells
@@ -1147,32 +1166,102 @@ export function createDungeonRenderer(
   dirLight.position.set(0.5, 1, 0.75);
   scene.add(dirLight);
 
-  // Shared atlas texture — created once, reused across all materials.
-  let sharedAtlasTex: THREE.Texture | null = null;
-  if (packedAtlas) {
-    sharedAtlasTex = new THREE.Texture(
-      packedAtlas.texture as HTMLCanvasElement,
-    );
-    sharedAtlasTex.magFilter = THREE.NearestFilter;
-    sharedAtlasTex.minFilter = THREE.NearestFilter;
-    sharedAtlasTex.needsUpdate = true;
+  // ── Surface textures (atlas and normals), optionally mipmapped ───────────
+  let mipmaps = options.mipmaps === true;
+  let mipmapsWarned = false;
+  /** Levels 1 and 2 of each canvas, built once. */
+  const mipLevelCache = new WeakMap<object, ImageData[]>();
+
+  /** The two smaller levels of an atlas-layout canvas, or null (with one warning) when it can't have any. */
+  function mipLevelsOf(
+    src: HTMLCanvasElement | OffscreenCanvas,
+    kind: "colour" | "normal",
+  ): ImageData[] | null {
+    const cached = mipLevelCache.get(src);
+    if (cached) return cached;
+    const w = src.width;
+    const h = src.height;
+    const ctx =
+      w % 4 === 0 && h % 4 === 0
+        ? (src.getContext("2d") as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null)
+        : null;
+    if (!ctx) {
+      if (!mipmapsWarned) console.warn("atomic-core: mipmaps need an atlas canvas with a 2d context and a size divisible by 4; drawing without them");
+      mipmapsWarned = true;
+      return null;
+    }
+    const base = ctx.getImageData(0, 0, w, h).data;
+    const rects = [...packedAtlas!.sprites.values()].map((s) => ({
+      x: Math.round(s.uvX * w),
+      y: Math.round(s.uvY * h),
+      w: Math.round(s.uvW * w),
+      h: Math.round(s.uvH * h),
+    }));
+    const levels = ([1, 2] as const).map((level) => {
+      const l = buildMipLevel(base, w, h, rects, level, kind);
+      const img = new ImageData(l.width, l.height);
+      img.data.set(l.data);
+      return img;
+    });
+    mipLevelCache.set(src, levels);
+    return levels;
   }
 
-  // ── Bump (normal-mapped) lighting ────────────────────────────────────────
-  // The normal texture is shared by reference with every atlas material
-  // (assigned after the uniform merge, which would clone it).
-  function makeNormalTex(src: HTMLCanvasElement | OffscreenCanvas): THREE.Texture {
+  function makeSurfaceTex(
+    src: HTMLCanvasElement | OffscreenCanvas,
+    kind: "colour" | "normal",
+  ): THREE.Texture {
     const tex = new THREE.Texture(src as HTMLCanvasElement);
     tex.magFilter = THREE.NearestFilter;
     tex.minFilter = THREE.NearestFilter;
-    tex.colorSpace = THREE.NoColorSpace; // linear data
+    if (kind === "normal") tex.colorSpace = THREE.NoColorSpace; // linear data
+    // The normals follow the colours: the shader samples both one way.
+    const levels =
+      mipmaps && packedAtlas && (kind === "colour" || atlasHasLevels()) ? mipLevelsOf(src, kind) : null;
+    if (levels) {
+      // Exactly three levels: three allocates as many as `mipmaps` holds, so
+      // the GPU never samples a smaller one.
+      tex.mipmaps = [src as HTMLCanvasElement, ...levels] as unknown as typeof tex.mipmaps;
+      tex.generateMipmaps = false;
+      tex.minFilter = THREE.LinearMipmapLinearFilter; // near texels stay nearest (magFilter)
+      // Blending with clear texels must not darken; the shader divides it out.
+      if (kind === "colour") tex.premultiplyAlpha = true;
+    }
     tex.needsUpdate = true;
     return tex;
   }
+
+  /** True when the shared atlas has smaller levels, so materials need MIPMAPS. */
+  function atlasHasLevels(): boolean {
+    return (sharedAtlasTex?.mipmaps?.length ?? 0) > 0;
+  }
+
+  /** Point a material at the shared atlas and compile MIPMAPS in or out. */
+  function applyAtlasToMaterial(mat: THREE.ShaderMaterial): void {
+    mat.uniforms["uAtlas"]!.value = sharedAtlasTex;
+    const want = atlasHasLevels();
+    if (want === (mat.defines?.["MIPMAPS"] !== undefined)) return;
+    const defines = { ...mat.defines };
+    if (want) defines["MIPMAPS"] = "";
+    else delete defines["MIPMAPS"];
+    mat.defines = defines;
+    mat.needsUpdate = true;
+  }
+
+  // Shared atlas texture — reused across all materials, by reference
+  // (assigned after the uniform merge, which would clone it).
+  let sharedAtlasTex: THREE.Texture | null = packedAtlas
+    ? makeSurfaceTex(packedAtlas.texture, "colour")
+    : null;
+
+  // ── Bump (normal-mapped) lighting ────────────────────────────────────────
+  // The normal texture is shared by reference with every atlas material too.
+  let normalSource: HTMLCanvasElement | OffscreenCanvas | null =
+    options.normalAtlas ?? null;
   const sanitizeBump = (v: number): number =>
     Number.isFinite(v) ? Math.max(0, v) : 1;
   let normalTex: THREE.Texture | null =
-    options.normalAtlas && packedAtlas ? makeNormalTex(options.normalAtlas) : null;
+    normalSource && packedAtlas ? makeSurfaceTex(normalSource, "normal") : null;
   const flatNormalTex = makeFlatNormalTex();
   let bumpAmount = sanitizeBump(options.bumpAmount ?? 1);
   const bumpLightRise = options.bumpLightRise ?? tileSize * 0.5;
@@ -1649,7 +1738,7 @@ export function createDungeonRenderer(
       uniforms: THREE.UniformsUtils.merge([
         THREE.UniformsLib.lights,
         makeBasicAtlasUniforms({
-          atlas: sharedAtlasTex!,
+          atlas: null as unknown as THREE.Texture, // assigned below: merge would clone it
           texelSize: new THREE.Vector2(1 / canvas.width, 1 / canvas.height),
           fogColor,
           fogNear,
@@ -1671,6 +1760,7 @@ export function createDungeonRenderer(
       ]),
       side: THREE.FrontSide,
     });
+    applyAtlasToMaterial(mat);
     Object.assign(mat.uniforms, cellLightUniforms);
     atlasMaterials.push(mat);
     applyPaletteToMaterial(mat);
@@ -4410,8 +4500,10 @@ export function createDungeonRenderer(
     },
     setNormalAtlas(atlas) {
       if (!packedAtlas) return;
+      normalSource = atlas;
+      if (atlas) mipLevelCache.delete(atlas); // the host may have redrawn the same canvas
       normalTex?.dispose();
-      normalTex = atlas ? makeNormalTex(atlas) : null;
+      normalTex = atlas ? makeSurfaceTex(atlas, "normal") : null;
       for (const mat of atlasMaterials) applyNormalsToMaterial(mat);
     },
     setBumpAmount(amount) {
@@ -4422,6 +4514,27 @@ export function createDungeonRenderer(
     },
     getBumpAmount() {
       return bumpAmount;
+    },
+    setMipmaps(on) {
+      const next = on === true;
+      if (next === mipmaps) return;
+      mipmaps = next;
+      // New textures each time: a texture's level count is fixed once uploaded.
+      if (packedAtlas) {
+        const old = sharedAtlasTex;
+        sharedAtlasTex = makeSurfaceTex(packedAtlas.texture, "colour");
+        for (const mat of atlasMaterials) applyAtlasToMaterial(mat);
+        old?.dispose();
+      }
+      if (normalTex && normalSource) {
+        const old = normalTex;
+        normalTex = makeSurfaceTex(normalSource, "normal");
+        for (const mat of atlasMaterials) applyNormalsToMaterial(mat);
+        old.dispose();
+      }
+    },
+    getMipmaps() {
+      return mipmaps;
     },
     setCellLighting(opts) {
       const ambient = opts?.ambient;

@@ -32,6 +32,7 @@ src/lib/
     fluidVoxels.ts
     paletteBands.ts
     paletteCheck.ts
+    mipLevels.ts
     particles.ts
   fluid/
     fluid.ts
@@ -200,8 +201,19 @@ Bump lighting for every atlas-shader surface (walls, floors, ceilings, skirts, c
 
 **Files:**
 - `rendering/basicLighting.ts` — `#ifdef NORMAL_MAP` in `BASIC_ATLAS_VERT` (`vBumpT`/`vBumpB`/`vBumpN` varyings, step 11) and `BASIC_ATLAS_FRAG` (`uNormalAtlas`, `uBumpAmount`, `uBumpLightRise`, `gBumpXY`, `decodeBump()`, `overlayTileUv()` split out of `sampleOverlayTile()`, step 5.2 bump shade); `normalAtlas` / `bumpAmount` / `bumpLightRise` params on `makeBasicAtlasUniforms()`; `makeFlatNormalTex()` (1×1 `[128,128,255,255]`)
-- `rendering/dungeonRenderer.ts` — `normalAtlas`, `bumpAmount`, `bumpLightRise` options; `makeNormalTex()`, `applyNormalsToMaterial()` (called from `makeAtlasMaterial()`, so doors and layers too); `setNormalAtlas()`, `setBumpAmount()`, `getBumpAmount()`; normal texture disposed in `destroy()`
+- `rendering/dungeonRenderer.ts` — `normalAtlas`, `bumpAmount`, `bumpLightRise` options; `makeSurfaceTex()`, `applyNormalsToMaterial()` (called from `makeAtlasMaterial()`, so doors and layers too); `setNormalAtlas()`, `setBumpAmount()`, `getBumpAmount()`; normal texture disposed in `destroy()`
 - `examples/localhost/normal-maps/` — brick wall and carved-arrow floor tiles with heights drawn in a canvas, added to the main atlas via `loadMultiAtlas()`; an inline Sobel (wrapping at tile edges) builds the normal atlas at each sprite's packed rect; bump-amount slider (`setBumpAmount`), normals on/off (`setNormalAtlas`), floor cells turned by `floorRotation` 1/2/3, a door with a brick pane (both sides), and a tinted brick wall decal layer
+
+---
+
+### Mipmaps on solid surfaces
+
+Opt-in smaller texture levels for every atlas-shader surface (walls, floors, ceilings, skirts, cell tops, door frames and panes, `addLayer()` decals), colour and normals, so distant surfaces sparkle less. `mipmaps: true` on `createDungeonRenderer` (default off = exactly the old textures and shader), or `setMipmaps(on)` / `getMipmaps()` at runtime. Two hand-built levels (half and quarter size) uploaded as `Texture.mipmaps` with `LinearMipmapLinearFilter`; magnified texels stay nearest. Each smaller texel averages the pixels of its own sprite in its block (needs sprites 4 px apart, which `PADDING` in `textureLoader.ts` gives); colours are alpha-weighted and uploaded premultiplied, so clear pixels never darken. The shader takes up to 4 samples along the direction a surface is squashed in, picks the level from the other direction, and clamps every sample per level so blending never reads outside the sprite. It fades from nearest to blended between 1 and 1.5 texels per pixel. On opaque materials hole edges cut at half coverage, relative to the alpha of the base texels there, so a decal that is faint all over stays. Blending makes in-between colours, so it does not suit `'paletteBands'`. Billboards and fluid surfaces make their own textures and stay unfiltered. An atlas canvas with no 2d context or a size not divisible by 4 warns once and draws without them.
+
+**Files:**
+- `rendering/mipLevels.ts` — `buildMipLevel(src, width, height, rects, level, kind)` (pure, no THREE or DOM; re-exported from the package index), `MipRect`
+- `rendering/basicLighting.ts` — `#ifdef MIPMAPS` in `BASIC_ATLAS_FRAG`: `mipOf()`, `sampleMip()`, `sampleRect()`, `bumpRect()`, `isHole()`; `tileRect()` split out of `overlayTileUv()`
+- `rendering/dungeonRenderer.ts` — `mipmaps` option; `applyAtlasToMaterial()` (atlas uniform and `MIPMAPS` define); `makeSurfaceTex()` builds the shared atlas and normal textures, `mipLevelsOf()` caches the levels per canvas; `setMipmaps()` (new textures, assigned to every atlas material), `getMipmaps()`
 
 ---
 

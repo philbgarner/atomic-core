@@ -429,7 +429,116 @@ varying vec3 vBumpB; // view-space texture +v axis
 varying vec3 vBumpN; // view-space face normal
 // Tangent-space normal xy of the current fragment, composited like the colour.
 vec2 gBumpXY = vec2(0.0);
-vec2 decodeBump(vec2 uv) { vec2 c = texture2D(uNormalAtlas, uv).rg * 255.0; return (c - 128.0) / 127.0; }
+vec2 bumpXY(vec4 texel) { return (texel.rg * 255.0 - 128.0) / 127.0; }
+vec2 decodeBump(vec2 uv) { return bumpXY(texture2D(uNormalAtlas, uv)); }
+#endif
+
+#ifdef MIPMAPS
+// ── Smaller texture levels (only when MIPMAPS is defined) ────────────────────
+// uAtlas then holds levels 0..2 with premultiplied alpha, uNormalAtlas levels
+// 0..2. Magnified texels stay nearest. A minified fragment averages up to 4
+// samples along the direction its surface is squashed in, each blended between
+// texels and levels, so the level only has to suit the other direction.
+#define MAX_TAPS 4
+#define FADE_END 1.5 // base texels per pixel where the nearest look has fully faded out
+vec2 gLocalDx; // screen derivatives of vLocalUv, taken before any branch or discard
+vec2 gLocalDy;
+
+// How to sample one tile at this fragment. Lengths are in base texels.
+struct Mip {
+  vec2  pos;   // vLocalUv in the atlas
+  vec2  major; // the longer side of the pixel's footprint
+  vec2  lo;    // bounds that keep blending on this tile's own texels
+  vec2  hi;
+  vec2  nearLo; // the same for a nearest base sample
+  vec2  nearHi;
+  float lod;
+  float taps;
+  float fade;  // 0 = nearest base texel, 1 = blended
+};
+
+Mip mipOf(vec4 rect) {
+  Mip m;
+  vec2 org  = rect.xy / uTexelSize;
+  vec2 span = rect.zw / uTexelSize;
+  vec2 dx   = gLocalDx * span;
+  vec2 dy   = gLocalDy * span;
+  float lx  = length(dx);
+  float ly  = length(dy);
+  float big = max(lx, ly);
+  m.pos   = org + vLocalUv * span;
+  m.major = lx > ly ? dx : dy;
+  m.fade  = smoothstep(1.0, FADE_END, big);
+  float want = max(max(min(lx, ly), big / float(MAX_TAPS)), 1e-4);
+  m.taps = clamp(ceil(big / want - 0.01), 1.0, float(MAX_TAPS));
+  // Never exactly 0, which would pick the nearest filter.
+  m.lod  = clamp(log2(want), 0.001, 2.0);
+  // A level texel covers s base texels. Stopping at the centre of the first and
+  // last one holding this tile's pixels, on both levels involved, blends
+  // nothing from outside the tile.
+  vec2 p0  = floor(org + 0.5);              // first base texel
+  vec2 p1  = floor(org + span + 0.5) - 1.0; // last
+  float s0 = exp2(floor(m.lod));
+  float s1 = exp2(ceil(m.lod));
+  m.lo = max((floor(p0 / s0) + 0.5) * s0, (floor(p0 / s1) + 0.5) * s1);
+  m.hi = min((floor(p1 / s0) + 0.5) * s0, (floor(p1 / s1) + 0.5) * s1);
+  m.nearLo = org + 0.5;
+  m.nearHi = org + span - 0.5;
+  return m;
+}
+
+vec2 tapPos(Mip m, int i) {
+  return m.pos + m.major * ((float(i) + 0.5) / m.taps - 0.5);
+}
+
+vec4 nearTexel(sampler2D tex, Mip m, vec2 pos) {
+  return textureLod(tex, clamp(pos, m.nearLo, m.nearHi) * uTexelSize, 0.0);
+}
+
+vec4 sampleMip(sampler2D tex, Mip m) {
+  vec4 near = vec4(0.0);
+  if (m.fade < 1.0) near = nearTexel(tex, m, m.pos);
+  if (m.fade <= 0.0) return near;
+  vec4 sum = vec4(0.0);
+  for (int i = 0; i < MAX_TAPS; i++) {
+    if (float(i) >= m.taps) break;
+    sum += textureLod(tex, max(min(tapPos(m, i), m.hi), m.lo) * uTexelSize, m.lod);
+  }
+  return mix(near, sum / m.taps, m.fade);
+}
+
+vec4 sampleRect(vec4 rect) {
+  vec4 c = sampleMip(uAtlas, mipOf(rect));
+  return vec4(c.rgb / max(c.a, 1e-4), c.a);
+}
+
+#ifdef NORMAL_MAP
+vec2 bumpRect(vec4 rect) { return bumpXY(sampleMip(uNormalAtlas, mipOf(rect))); }
+#endif
+
+// Whether alpha a, from sampleRect(rect), is a hole. An opaque surface draws
+// any texel with some alpha, however faint, so a blended hole edge is cut where
+// it is half covered: at half the alpha its base texels have there. What stays
+// gets those texels' alpha: nothing blends an opaque surface, so a part-covered
+// alpha would let the page behind the canvas show through.
+bool isHole(inout float a, vec4 rect) {
+  if (a < 0.01) return true;
+#ifdef OPAQUE
+  if (a > 0.999) return false;
+  Mip m = mipOf(rect);
+  if (m.fade <= 0.0) return false;
+  float most = 0.0;
+  for (int i = 0; i < MAX_TAPS; i++) {
+    if (float(i) >= m.taps) break;
+    most = max(most, nearTexel(uAtlas, m, tapPos(m, i)).a);
+  }
+  if (most < 0.01 || a < 0.5 * most) return true;
+  a = most;
+  return false;
+#else
+  return false;
+#endif
+}
 #endif
 
 #ifdef PALETTE_BANDS
@@ -461,12 +570,16 @@ vec3 compositeOverlay(vec3 base, vec4 oc) {
 }
 
 ${CELL_LIGHT_GLSL}
-// Look up tile ID's UV rect from the 1D tileUvLookup and return the atlas UV
-// at vLocalUv within that rect (clamped half a texel inside it).
-vec2 overlayTileUv(float id) {
+// Tile ID's UV rect (uvX, uvY, uvW, uvH) from the 1D tileUvLookup.
+vec4 tileRect(float id) {
   // Centre-sample the 1D texture to avoid filtering artifacts on the boundary.
   vec2 luv = vec2((id + 0.5) / uTileUvCount, 0.5);
-  vec4 tr  = texture2D(uTileUvLookup, luv); // (uvX, uvY, uvW, uvH)
+  return texture2D(uTileUvLookup, luv);
+}
+
+// The atlas UV at vLocalUv within tile ID's rect (clamped half a texel inside it).
+vec2 overlayTileUv(float id) {
+  vec4 tr  = tileRect(id);
   // Inset by half a texel on each edge to prevent bleeding from adjacent tiles.
   vec2 ov  = clamp(
     tr.xy + vLocalUv * tr.zw,
@@ -478,16 +591,31 @@ vec2 overlayTileUv(float id) {
 
 // Sample the atlas tile with ID id at vLocalUv. Used by the overlay passes.
 vec4 sampleOverlayTile(float id) {
+#ifdef MIPMAPS
+  return sampleRect(tileRect(id));
+#else
   return texture2D(uAtlas, overlayTileUv(id));
+#endif
 }
 
 #ifdef NORMAL_MAP
-#define BUMP_OVERLAY(id, oc) gBumpXY = mix(gBumpXY, decodeBump(overlayTileUv(TILE_ID(id))), (oc).a)
+vec2 sampleOverlayBump(float id) {
+#ifdef MIPMAPS
+  return bumpRect(tileRect(id));
+#else
+  return decodeBump(overlayTileUv(id));
+#endif
+}
+#define BUMP_OVERLAY(id, oc) gBumpXY = mix(gBumpXY, sampleOverlayBump(TILE_ID(id)), (oc).a)
 #else
 #define BUMP_OVERLAY(id, oc)
 #endif
 
 void main() {
+#ifdef MIPMAPS
+  gLocalDx = dFdx(vLocalUv);
+  gLocalDy = dFdy(vLocalUv);
+#endif
 #ifdef PALETTE_BANDS
   vec4 lightTexel = texture2D(uLightLevel, vLightUv);
   gLevel = floor((vIsWall > 0.5 ? lightTexel.g : lightTexel.r) * 255.0 + 0.5);
@@ -510,17 +638,33 @@ void main() {
   float variantBase = TILE_ID(vTileId);
   if (baseTileId > 0.5) {
     color = sampleOverlayTile(TILE_ID(baseTileId));
+#ifdef MIPMAPS
+    if (isHole(color.a, tileRect(TILE_ID(baseTileId)))) discard;
+#else
     if (color.a < 0.01) discard;
+#endif
 #ifdef NORMAL_MAP
-    gBumpXY = decodeBump(overlayTileUv(TILE_ID(baseTileId)));
+    gBumpXY = sampleOverlayBump(TILE_ID(baseTileId));
 #endif
   } else if (variantBase != vTileId) {
     color = sampleOverlayTile(variantBase);
+#ifdef MIPMAPS
+    if (isHole(color.a, tileRect(variantBase))) discard;
+#else
     if (color.a < 0.01) discard;
+#endif
 #ifdef NORMAL_MAP
-    gBumpXY = decodeBump(overlayTileUv(variantBase));
+    gBumpXY = sampleOverlayBump(variantBase);
 #endif
   } else {
+#ifdef MIPMAPS
+    vec4 rect = vec4(vTileOrigin, vTileSize);
+    color = sampleRect(rect);
+    if (isHole(color.a, rect)) discard;
+#ifdef NORMAL_MAP
+    gBumpXY = bumpRect(rect);
+#endif
+#else
     vec2 uvMin   = vTileOrigin + uTexelSize * 0.5;
     vec2 uvMax   = vTileOrigin + vTileSize  - uTexelSize * 0.5;
     vec2 atlasUv = clamp(vAtlasUv, uvMin, uvMax);
@@ -528,6 +672,7 @@ void main() {
     if (color.a < 0.01) discard;
 #ifdef NORMAL_MAP
     gBumpXY = decodeBump(atlasUv);
+#endif
 #endif
   }
 

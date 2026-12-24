@@ -145,6 +145,7 @@ export function resolveSprite(
 // Internal: shelf packing
 // ---------------------------------------------------------------------------
 
+// Keeps sprites 4 pixels apart, which buildMipLevel() (mipLevels.ts) relies on.
 const PADDING = 2;
 
 type LayoutEntry = {

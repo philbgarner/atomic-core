@@ -30,6 +30,8 @@ export type { DungeonRendererOptions, DungeonRenderer, CellInfo, FaceTileSpec, D
 export { capCells, ceilingTopY } from './rendering/cellCaps'
 export type { CapCell, CapCells } from './rendering/cellCaps'
 export { packFaceTint, computeFaceCorners } from './rendering/atlasGeometry'
+export { buildMipLevel } from './rendering/mipLevels'
+export type { MipRect } from './rendering/mipLevels'
 export { computeCellLighting, sampleCellLighting } from './rendering/cellLighting'
 export type { CellLight, CellLightKind } from './rendering/cellLighting'
 export { loadSkybox } from './rendering/skybox'
