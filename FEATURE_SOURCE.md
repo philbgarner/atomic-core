@@ -17,6 +17,7 @@ src/lib/
     atlasGeometry.ts
     doorRenderer.ts
     torchLighting.ts
+    underwater.ts
     basicLighting.ts
     camera.ts
     tileAtlas.ts
@@ -192,6 +193,19 @@ Art-QA post-process pass. `paletteCheck: { palette, tolerance? }` on `createDung
 - `rendering/paletteCheck.ts` — `PaletteCheckOptions` type, `PALETTE_CHECK_MAX_COLORS` (256); `parsePaletteColors()` (CSS/number → 0-255 triplets, throws on empty, >256 or unparsable entries), `clampPaletteTolerance()`; `createPaletteCheckPass()` (`FramebufferTexture` copy, blit `ShaderMaterial` reading the palette from a 256×1 RGBA8 `DataTexture` (`uPaletteTex`, nearest, no colour space) with a `uCount` uniform, fullscreen triangle; `apply()`, `setPalette()`, `dispose()`)
 - `rendering/dungeonRenderer.ts` — `paletteCheck` option, `overlayScene`, `setPaletteCheck()`; `renderFrame()` used by `tick()` and `validatePalette()`; pass disposed on `setPaletteCheck(null)` and `destroy()`
 - `index.ts` — exports `parsePaletteColors`, `clampPaletteTolerance`, `PALETTE_CHECK_MAX_COLORS`, `PaletteCheckOptions`
+
+---
+
+### Underwater pass (tint, murk, sway and a water line)
+
+Post-process pass for a camera below a fluid's surface. `renderer.setUnderwater({ surfaceY, color, murkDistance, strength, swayPixels })` tints the part of the picture below `surfaceY`, fades it into `color` with distance and sways it sideways; `null` (or `strength` 0) turns it off and frees its resources. A pixel is under when its view ray crosses an imagined lens `UNDERWATER_LENS` (0.5) in front of the eye below the surface, so a surface cutting the view gives a split picture with a water line; pixels above it keep their exact bytes. Runs after the palette check and before `overlayScene`; `validatePalette()` ignores it. The scene is drawn a second time, for its depth, only while some pixel is under. The host works out the surface height at the camera and sets the voxel surface's `setLensCut(UNDERWATER_LENS)` meanwhile, which leaves out fluid nearer than the lens and the sides against walls.
+
+**Files:**
+- `rendering/underwater.ts` — `UnderwaterOptions`, `UnderwaterState` types; `UNDERWATER_LENS`; `underwaterState(camera, surfaceY)` (`'above' | 'split' | 'below'`); `normaliseUnderwater()`; `createUnderwaterPass()` (`FramebufferTexture` copy, depth target, blit `ShaderMaterial`; `apply()`, `set()`, `dispose()`)
+- `rendering/dungeonRenderer.ts` — `setUnderwater()`, the pass in `renderFrame()`, disposed on `setUnderwater(null)` and `destroy()`
+- `rendering/fluidVoxels.ts` — `setLensCut()` (`uLensCut`), sides against solid cells marked `KIND_WALL_SIDE`
+- `rendering/billboardSprites.ts` — `userData.underwaterDepth` on layer materials: they write depth in the pass's depth draw only
+- `index.ts` — exports `UNDERWATER_LENS`, `underwaterState`, `UnderwaterOptions`, `UnderwaterState`
 
 ---
 

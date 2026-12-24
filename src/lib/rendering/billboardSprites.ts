@@ -319,6 +319,8 @@ export function createBillboard(
 			depthWrite: false,
 			side: THREE.DoubleSide,
 			lights: true,
+			// The underwater pass needs the sprite's depth (see underwater.ts).
+			userData: { underwaterDepth: true },
 		});
 	}
 

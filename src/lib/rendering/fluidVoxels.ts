@@ -201,6 +201,15 @@ export interface VoxelFluidSurfaceHandle {
   setPours(pours: readonly VoxelPour[] | null): void;
   /** Sets the surface's fog, normally the same values given to the renderer. */
   setFog(color: THREE.ColorRepresentation, near: number, far: number): void;
+  /**
+   * Leaves out the parts of the surface nearer to the camera than `distance`
+   * (measured straight ahead, world units; 0 = nothing, the default). Set it to
+   * `UNDERWATER_LENS` while `renderer.setUnderwater()` is on, so no surface
+   * stands between the eye and the lens the water line is cut on. While it is
+   * above 0, the sides against solid cells are left out too: they are only seen
+   * from inside the fluid, where they would hide the walls.
+   */
+  setLensCut(distance: number): void;
   /** Sets the fixed surface light multiplier. */
   setSurfaceLight(value: number): void;
   /** Removes the mesh and disposes its geometry, material and atlas texture. */
@@ -343,6 +352,8 @@ uniform float uVoxelShade;
 uniform sampler2D uCellLight;
 uniform vec2 uCellLightGrid;
 uniform float uCellAmbient;
+// Fragments nearer than this (straight ahead) are left out (setLensCut).
+uniform float uLensCut;
 
 varying vec2 vUv;
 varying vec3 vColor;
@@ -360,6 +371,10 @@ varying vec2 vCellLightUv;
 ${CELL_LIGHT_GLSL}
 void main() {
   if (vKind < -0.5) discard;
+  // 1 / gl_FragCoord.w is the distance straight ahead.
+  if (gl_FragCoord.w * uLensCut > 1.0) discard;
+  // Seen from inside the fluid, a side against a wall would hide the wall.
+  if (uLensCut > 0.0 && vKind > 1.1 && vKind < 1.5) discard;
   vec3 color;
   float alpha;
   bool hasRect = vFoamRect.z > 0.0 && uHasAtlas > 0.5;
@@ -453,6 +468,9 @@ interface ResolvedLook {
   frameMs: number;
   bands: ResolvedBand[];
 }
+
+/** aKind of a side against a solid cell: drawn like a plain side (1), left out while a lens cut is set. */
+const KIND_WALL_SIDE = 1.25;
 
 /**
  * Adds a voxel fluid surface to `renderer.scene` for `field` (see the file
@@ -699,6 +717,7 @@ export function createVoxelFluidSurface(
     uFogFar: { value: options.fogFar ?? tileSize * 16 },
     uVoxelShade: { value: 1 },
     uTime: { value: 0 },
+    uLensCut: { value: 0 },
   };
   const material = new THREE.ShaderMaterial({
     vertexShader: VOXEL_VERT,
@@ -1041,7 +1060,7 @@ export function createVoxelFluidSurface(
         positions.set([ax, top, az, bx, top, bz, bx, bottom, bz, ax, bottom, az], q * 12);
         for (let v = 0; v < 4; v++) {
           const k = q * 4 + v;
-          kinds[k] = 1;
+          kinds[k] = nb < 0 ? KIND_WALL_SIDE : 1;
           shades[k] = 1;
           colors[k * 3] = sr;
           colors[k * 3 + 1] = sg;
@@ -1205,6 +1224,9 @@ export function createVoxelFluidSurface(
       fogColor.set(color);
       ownUniforms.uFogNear.value = near;
       ownUniforms.uFogFar.value = far;
+    },
+    setLensCut(distance) {
+      ownUniforms.uLensCut.value = Number.isFinite(distance) ? Math.max(0, distance) : 0;
     },
     setSurfaceLight(value) {
       ownUniforms.uSurfaceLight.value = value;

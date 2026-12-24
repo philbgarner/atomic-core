@@ -79,6 +79,9 @@ import {
 } from "./paletteCheck";
 import type { PaletteCheckOptions, PaletteCheckPass } from "./paletteCheck";
 export type { PaletteCheckOptions } from "./paletteCheck";
+import { createUnderwaterPass, normaliseUnderwater } from "./underwater";
+import type { UnderwaterOptions, UnderwaterPass } from "./underwater";
+export type { UnderwaterOptions, UnderwaterState } from "./underwater";
 import type { SkyboxOptions } from "./skybox";
 export type { SkyboxFaces, SkyboxOptions } from "./skybox";
 import {
@@ -853,7 +856,7 @@ export type DungeonRenderer = {
    * Dev tool: render a frame and count pixels whose colour isn't in
    * `palette` (CSS colour strings or `0xRRGGBB` numbers). Useful for
    * checking that `'paletteBands'` output obeys the art palette. Reads back
-   * the frame without `overlayScene`. While the palette check pass is on it
+   * the frame without `overlayScene` and the underwater pass. While the palette check pass is on it
    * reads the checked image, so its magenta pixels count as off-palette
    * (unless `palette` contains `#ff00ff`).
    */
@@ -871,6 +874,21 @@ export type DungeonRenderer = {
    * is left unchanged). See {@link PaletteCheckOptions}.
    */
   setPaletteCheck(palette: (string | number)[] | null, tolerance?: number): void;
+  /**
+   * Draw the part of the picture below `surfaceY` as if seen from under water
+   * (tint, murk with distance, slow sway, a water line where the surface cuts
+   * the view), or stop with `null` or a `strength` of 0. Runs after the palette
+   * check and before `overlayScene`; its colours aren't checked, and
+   * `validatePalette()` reads the frame without it. The sway runs on
+   * `effectClock`. While any pixel is under, the scene is drawn a second time
+   * for its depth; otherwise an idle pass costs nothing, and off releases its
+   * GPU resources. Clicks and picking ignore the sway. Works out nothing about
+   * fluid by itself: give it the surface's height at the camera, and set the
+   * voxel fluid surface's `setLensCut(UNDERWATER_LENS)` meanwhile. Throws an
+   * `Error` for a `surfaceY` that isn't finite or a `murkDistance` that isn't
+   * above 0 (the current setting stays).
+   */
+  setUnderwater(options: UnderwaterOptions | null): void;
   /**
    * Replace the bump normal atlas (see `DungeonRendererOptions.normalAtlas`),
    * or pass `null` to turn normal mapping off. Updates every atlas material;
@@ -1082,17 +1100,33 @@ export function createDungeonRenderer(
     setPaletteCheckImpl(options.paletteCheck.palette, options.paletteCheck.tolerance);
   }
   const paletteBufSize = new THREE.Vector2();
+
+  // Underwater pass (underwater.ts): null = off, no resources.
+  let underwaterPass: UnderwaterPass | null = null;
+  function setUnderwaterImpl(o: UnderwaterOptions | null): void {
+    const next = o === null ? null : normaliseUnderwater(o);
+    if (!next || next.strength === 0) {
+      underwaterPass?.dispose();
+      underwaterPass = null;
+    } else if (underwaterPass) underwaterPass.set(next);
+    else underwaterPass = createUnderwaterPass(next);
+  }
+
   /**
-   * Draw one frame: the level scene, the palette check pass (when on), then
-   * `overlayScene` (when it has anything and `withOverlay`).
+   * Draw one frame: the level scene and the palette check pass (when on), then,
+   * when `live`, the underwater pass (when on) and `overlayScene` (when it has anything).
    */
-  function renderFrame(withOverlay: boolean): void {
+  function renderFrame(live: boolean): void {
     glRenderer.render(scene, camera);
     if (paletteCheckPass) {
       glRenderer.getDrawingBufferSize(paletteBufSize);
       paletteCheckPass.apply(glRenderer, paletteBufSize.x, paletteBufSize.y);
     }
-    if (withOverlay && overlayScene.children.length > 0) {
+    if (live && underwaterPass) {
+      glRenderer.getDrawingBufferSize(paletteBufSize);
+      underwaterPass.apply(glRenderer, scene, camera, paletteBufSize.x, paletteBufSize.y, effectClock());
+    }
+    if (live && overlayScene.children.length > 0) {
       const prevAutoClear = glRenderer.autoClear;
       glRenderer.autoClear = false;
       glRenderer.render(overlayScene, camera);
@@ -4498,6 +4532,9 @@ export function createDungeonRenderer(
     setPaletteCheck(palette, tolerance) {
       setPaletteCheckImpl(palette, tolerance);
     },
+    setUnderwater(o) {
+      setUnderwaterImpl(o);
+    },
     setNormalAtlas(atlas) {
       if (!packedAtlas) return;
       normalSource = atlas;
@@ -4569,6 +4606,8 @@ export function createDungeonRenderer(
       particleLayer.dispose();
       paletteCheckPass?.dispose();
       paletteCheckPass = null;
+      underwaterPass?.dispose();
+      underwaterPass = null;
       orbitControls?.dispose();
       orbitControls = null;
       ro.disconnect();
