@@ -5956,7 +5956,116 @@ varying vec3 vBumpB; // view-space texture +v axis
 varying vec3 vBumpN; // view-space face normal
 // Tangent-space normal xy of the current fragment, composited like the colour.
 vec2 gBumpXY = vec2(0.0);
-vec2 decodeBump(vec2 uv) { vec2 c = texture2D(uNormalAtlas, uv).rg * 255.0; return (c - 128.0) / 127.0; }
+vec2 bumpXY(vec4 texel) { return (texel.rg * 255.0 - 128.0) / 127.0; }
+vec2 decodeBump(vec2 uv) { return bumpXY(texture2D(uNormalAtlas, uv)); }
+#endif
+
+#ifdef MIPMAPS
+// ── Smaller texture levels (only when MIPMAPS is defined) ────────────────────
+// uAtlas then holds levels 0..2 with premultiplied alpha, uNormalAtlas levels
+// 0..2. Magnified texels stay nearest. A minified fragment averages up to 4
+// samples along the direction its surface is squashed in, each blended between
+// texels and levels, so the level only has to suit the other direction.
+#define MAX_TAPS 4
+#define FADE_END 1.5 // base texels per pixel where the nearest look has fully faded out
+vec2 gLocalDx; // screen derivatives of vLocalUv, taken before any branch or discard
+vec2 gLocalDy;
+
+// How to sample one tile at this fragment. Lengths are in base texels.
+struct Mip {
+  vec2  pos;   // vLocalUv in the atlas
+  vec2  major; // the longer side of the pixel's footprint
+  vec2  lo;    // bounds that keep blending on this tile's own texels
+  vec2  hi;
+  vec2  nearLo; // the same for a nearest base sample
+  vec2  nearHi;
+  float lod;
+  float taps;
+  float fade;  // 0 = nearest base texel, 1 = blended
+};
+
+Mip mipOf(vec4 rect) {
+  Mip m;
+  vec2 org  = rect.xy / uTexelSize;
+  vec2 span = rect.zw / uTexelSize;
+  vec2 dx   = gLocalDx * span;
+  vec2 dy   = gLocalDy * span;
+  float lx  = length(dx);
+  float ly  = length(dy);
+  float big = max(lx, ly);
+  m.pos   = org + vLocalUv * span;
+  m.major = lx > ly ? dx : dy;
+  m.fade  = smoothstep(1.0, FADE_END, big);
+  float want = max(max(min(lx, ly), big / float(MAX_TAPS)), 1e-4);
+  m.taps = clamp(ceil(big / want - 0.01), 1.0, float(MAX_TAPS));
+  // Never exactly 0, which would pick the nearest filter.
+  m.lod  = clamp(log2(want), 0.001, 2.0);
+  // A level texel covers s base texels. Stopping at the centre of the first and
+  // last one holding this tile's pixels, on both levels involved, blends
+  // nothing from outside the tile.
+  vec2 p0  = floor(org + 0.5);              // first base texel
+  vec2 p1  = floor(org + span + 0.5) - 1.0; // last
+  float s0 = exp2(floor(m.lod));
+  float s1 = exp2(ceil(m.lod));
+  m.lo = max((floor(p0 / s0) + 0.5) * s0, (floor(p0 / s1) + 0.5) * s1);
+  m.hi = min((floor(p1 / s0) + 0.5) * s0, (floor(p1 / s1) + 0.5) * s1);
+  m.nearLo = org + 0.5;
+  m.nearHi = org + span - 0.5;
+  return m;
+}
+
+vec2 tapPos(Mip m, int i) {
+  return m.pos + m.major * ((float(i) + 0.5) / m.taps - 0.5);
+}
+
+vec4 nearTexel(sampler2D tex, Mip m, vec2 pos) {
+  return textureLod(tex, clamp(pos, m.nearLo, m.nearHi) * uTexelSize, 0.0);
+}
+
+vec4 sampleMip(sampler2D tex, Mip m) {
+  vec4 near = vec4(0.0);
+  if (m.fade < 1.0) near = nearTexel(tex, m, m.pos);
+  if (m.fade <= 0.0) return near;
+  vec4 sum = vec4(0.0);
+  for (int i = 0; i < MAX_TAPS; i++) {
+    if (float(i) >= m.taps) break;
+    sum += textureLod(tex, max(min(tapPos(m, i), m.hi), m.lo) * uTexelSize, m.lod);
+  }
+  return mix(near, sum / m.taps, m.fade);
+}
+
+vec4 sampleRect(vec4 rect) {
+  vec4 c = sampleMip(uAtlas, mipOf(rect));
+  return vec4(c.rgb / max(c.a, 1e-4), c.a);
+}
+
+#ifdef NORMAL_MAP
+vec2 bumpRect(vec4 rect) { return bumpXY(sampleMip(uNormalAtlas, mipOf(rect))); }
+#endif
+
+// Whether alpha a, from sampleRect(rect), is a hole. An opaque surface draws
+// any texel with some alpha, however faint, so a blended hole edge is cut where
+// it is half covered: at half the alpha its base texels have there. What stays
+// gets those texels' alpha: nothing blends an opaque surface, so a part-covered
+// alpha would let the page behind the canvas show through.
+bool isHole(inout float a, vec4 rect) {
+  if (a < 0.01) return true;
+#ifdef OPAQUE
+  if (a > 0.999) return false;
+  Mip m = mipOf(rect);
+  if (m.fade <= 0.0) return false;
+  float most = 0.0;
+  for (int i = 0; i < MAX_TAPS; i++) {
+    if (float(i) >= m.taps) break;
+    most = max(most, nearTexel(uAtlas, m, tapPos(m, i)).a);
+  }
+  if (most < 0.01 || a < 0.5 * most) return true;
+  a = most;
+  return false;
+#else
+  return false;
+#endif
+}
 #endif
 
 #ifdef PALETTE_BANDS
@@ -5988,12 +6097,16 @@ vec3 compositeOverlay(vec3 base, vec4 oc) {
 }
 
 ${CELL_LIGHT_GLSL}
-// Look up tile ID's UV rect from the 1D tileUvLookup and return the atlas UV
-// at vLocalUv within that rect (clamped half a texel inside it).
-vec2 overlayTileUv(float id) {
+// Tile ID's UV rect (uvX, uvY, uvW, uvH) from the 1D tileUvLookup.
+vec4 tileRect(float id) {
   // Centre-sample the 1D texture to avoid filtering artifacts on the boundary.
   vec2 luv = vec2((id + 0.5) / uTileUvCount, 0.5);
-  vec4 tr  = texture2D(uTileUvLookup, luv); // (uvX, uvY, uvW, uvH)
+  return texture2D(uTileUvLookup, luv);
+}
+
+// The atlas UV at vLocalUv within tile ID's rect (clamped half a texel inside it).
+vec2 overlayTileUv(float id) {
+  vec4 tr  = tileRect(id);
   // Inset by half a texel on each edge to prevent bleeding from adjacent tiles.
   vec2 ov  = clamp(
     tr.xy + vLocalUv * tr.zw,
@@ -6005,16 +6118,31 @@ vec2 overlayTileUv(float id) {
 
 // Sample the atlas tile with ID id at vLocalUv. Used by the overlay passes.
 vec4 sampleOverlayTile(float id) {
+#ifdef MIPMAPS
+  return sampleRect(tileRect(id));
+#else
   return texture2D(uAtlas, overlayTileUv(id));
+#endif
 }
 
 #ifdef NORMAL_MAP
-#define BUMP_OVERLAY(id, oc) gBumpXY = mix(gBumpXY, decodeBump(overlayTileUv(TILE_ID(id))), (oc).a)
+vec2 sampleOverlayBump(float id) {
+#ifdef MIPMAPS
+  return bumpRect(tileRect(id));
+#else
+  return decodeBump(overlayTileUv(id));
+#endif
+}
+#define BUMP_OVERLAY(id, oc) gBumpXY = mix(gBumpXY, sampleOverlayBump(TILE_ID(id)), (oc).a)
 #else
 #define BUMP_OVERLAY(id, oc)
 #endif
 
 void main() {
+#ifdef MIPMAPS
+  gLocalDx = dFdx(vLocalUv);
+  gLocalDy = dFdy(vLocalUv);
+#endif
 #ifdef PALETTE_BANDS
   vec4 lightTexel = texture2D(uLightLevel, vLightUv);
   gLevel = floor((vIsWall > 0.5 ? lightTexel.g : lightTexel.r) * 255.0 + 0.5);
@@ -6037,17 +6165,33 @@ void main() {
   float variantBase = TILE_ID(vTileId);
   if (baseTileId > 0.5) {
     color = sampleOverlayTile(TILE_ID(baseTileId));
+#ifdef MIPMAPS
+    if (isHole(color.a, tileRect(TILE_ID(baseTileId)))) discard;
+#else
     if (color.a < 0.01) discard;
+#endif
 #ifdef NORMAL_MAP
-    gBumpXY = decodeBump(overlayTileUv(TILE_ID(baseTileId)));
+    gBumpXY = sampleOverlayBump(TILE_ID(baseTileId));
 #endif
   } else if (variantBase != vTileId) {
     color = sampleOverlayTile(variantBase);
+#ifdef MIPMAPS
+    if (isHole(color.a, tileRect(variantBase))) discard;
+#else
     if (color.a < 0.01) discard;
+#endif
 #ifdef NORMAL_MAP
-    gBumpXY = decodeBump(overlayTileUv(variantBase));
+    gBumpXY = sampleOverlayBump(variantBase);
 #endif
   } else {
+#ifdef MIPMAPS
+    vec4 rect = vec4(vTileOrigin, vTileSize);
+    color = sampleRect(rect);
+    if (isHole(color.a, rect)) discard;
+#ifdef NORMAL_MAP
+    gBumpXY = bumpRect(rect);
+#endif
+#else
     vec2 uvMin   = vTileOrigin + uTexelSize * 0.5;
     vec2 uvMax   = vTileOrigin + vTileSize  - uTexelSize * 0.5;
     vec2 atlasUv = clamp(vAtlasUv, uvMin, uvMax);
@@ -6055,6 +6199,7 @@ void main() {
     if (color.a < 0.01) discard;
 #ifdef NORMAL_MAP
     gBumpXY = decodeBump(atlasUv);
+#endif
 #endif
   }
 
@@ -8468,6 +8613,72 @@ function createDoorMesh(door, deps) {
 	};
 }
 //#endregion
+//#region src/lib/rendering/mipLevels.ts
+/**
+* One smaller copy of an RGBA atlas (`src`, row by row, not premultiplied):
+* half size for `level` 1, quarter size for 2. Each output texel is the average
+* of the pixels of one sprite (`rects`) in one block of base pixels; pixels
+* outside the sprite never count.
+*
+* - `"colour"`: colours weighted by alpha, so clear pixels don't darken; alpha
+*   is the plain average. Texels outside every sprite are transparent.
+* - `"normal"`: the plain average, opaque, so opposite slopes cancel to flat.
+*   Texels outside every sprite are flat (128, 128, 255).
+*
+* Sprites must be at least 4 pixels apart, or a block could hold pixels of two
+* of them: that is why `level` stops at 2. `textureLoader`'s `PADDING` does it.
+*/
+function buildMipLevel(src, width, height, rects, level, kind) {
+	const s = 1 << level;
+	const outW = width >> level;
+	const outH = height >> level;
+	const data = new Uint8ClampedArray(outW * outH * 4);
+	const normal = kind === "normal";
+	if (normal) for (let i = 0; i < data.length; i += 4) {
+		data[i] = 128;
+		data[i + 1] = 128;
+		data[i + 2] = 255;
+		data[i + 3] = 255;
+	}
+	for (const r of rects) {
+		const x0 = Math.max(0, r.x);
+		const y0 = Math.max(0, r.y);
+		const x1 = Math.min(width, r.x + r.w);
+		const y1 = Math.min(height, r.y + r.h);
+		if (x1 <= x0 || y1 <= y0) continue;
+		const tx1 = Math.min(outW - 1, Math.floor((x1 - 1) / s));
+		const ty1 = Math.min(outH - 1, Math.floor((y1 - 1) / s));
+		for (let ty = Math.floor(y0 / s); ty <= ty1; ty++) {
+			const by0 = Math.max(y0, ty * s);
+			const by1 = Math.min(y1, (ty + 1) * s);
+			for (let tx = Math.floor(x0 / s); tx <= tx1; tx++) {
+				const bx0 = Math.max(x0, tx * s);
+				const bx1 = Math.min(x1, (tx + 1) * s);
+				let sr = 0, sg = 0, sb = 0, sw = 0;
+				for (let y = by0; y < by1; y++) for (let x = bx0; x < bx1; x++) {
+					const p = (y * width + x) * 4;
+					const w = normal ? 1 : src[p + 3];
+					sr += src[p] * w;
+					sg += src[p + 1] * w;
+					sb += src[p + 2] * w;
+					sw += w;
+				}
+				if (sw === 0) continue;
+				const o = (ty * outW + tx) * 4;
+				data[o] = Math.round(sr / sw);
+				data[o + 1] = Math.round(sg / sw);
+				data[o + 2] = Math.round(sb / sw);
+				if (!normal) data[o + 3] = Math.round(sw / ((bx1 - bx0) * (by1 - by0)));
+			}
+		}
+	}
+	return {
+		data,
+		width: outW,
+		height: outH
+	};
+}
+//#endregion
 //#region src/lib/entities/moveAnim.ts
 function computeEntityMovePosition(anim, now, durationMs, easing) {
 	if (durationMs <= 0) return {
@@ -8683,23 +8894,72 @@ function createDungeonRenderer(element, game, options = {}) {
 	const dirLight = new THREE.DirectionalLight(16777215, .6);
 	dirLight.position.set(.5, 1, .75);
 	scene.add(dirLight);
-	let sharedAtlasTex = null;
-	if (packedAtlas) {
-		sharedAtlasTex = new THREE.Texture(packedAtlas.texture);
-		sharedAtlasTex.magFilter = THREE.NearestFilter;
-		sharedAtlasTex.minFilter = THREE.NearestFilter;
-		sharedAtlasTex.needsUpdate = true;
+	let mipmaps = options.mipmaps === true;
+	let mipmapsWarned = false;
+	/** Levels 1 and 2 of each canvas, built once. */
+	const mipLevelCache = /* @__PURE__ */ new WeakMap();
+	/** The two smaller levels of an atlas-layout canvas, or null (with one warning) when it can't have any. */
+	function mipLevelsOf(src, kind) {
+		const cached = mipLevelCache.get(src);
+		if (cached) return cached;
+		const w = src.width;
+		const h = src.height;
+		const ctx = w % 4 === 0 && h % 4 === 0 ? src.getContext("2d") : null;
+		if (!ctx) {
+			if (!mipmapsWarned) console.warn("atomic-core: mipmaps need an atlas canvas with a 2d context and a size divisible by 4; drawing without them");
+			mipmapsWarned = true;
+			return null;
+		}
+		const base = ctx.getImageData(0, 0, w, h).data;
+		const rects = [...packedAtlas.sprites.values()].map((s) => ({
+			x: Math.round(s.uvX * w),
+			y: Math.round(s.uvY * h),
+			w: Math.round(s.uvW * w),
+			h: Math.round(s.uvH * h)
+		}));
+		const levels = [1, 2].map((level) => {
+			const l = buildMipLevel(base, w, h, rects, level, kind);
+			const img = new ImageData(l.width, l.height);
+			img.data.set(l.data);
+			return img;
+		});
+		mipLevelCache.set(src, levels);
+		return levels;
 	}
-	function makeNormalTex(src) {
+	function makeSurfaceTex(src, kind) {
 		const tex = new THREE.Texture(src);
 		tex.magFilter = THREE.NearestFilter;
 		tex.minFilter = THREE.NearestFilter;
-		tex.colorSpace = THREE.NoColorSpace;
+		if (kind === "normal") tex.colorSpace = THREE.NoColorSpace;
+		const levels = mipmaps && packedAtlas && (kind === "colour" || atlasHasLevels()) ? mipLevelsOf(src, kind) : null;
+		if (levels) {
+			tex.mipmaps = [src, ...levels];
+			tex.generateMipmaps = false;
+			tex.minFilter = THREE.LinearMipmapLinearFilter;
+			if (kind === "colour") tex.premultiplyAlpha = true;
+		}
 		tex.needsUpdate = true;
 		return tex;
 	}
+	/** True when the shared atlas has smaller levels, so materials need MIPMAPS. */
+	function atlasHasLevels() {
+		return (sharedAtlasTex?.mipmaps?.length ?? 0) > 0;
+	}
+	/** Point a material at the shared atlas and compile MIPMAPS in or out. */
+	function applyAtlasToMaterial(mat) {
+		mat.uniforms["uAtlas"].value = sharedAtlasTex;
+		const want = atlasHasLevels();
+		if (want === (mat.defines?.["MIPMAPS"] !== void 0)) return;
+		const defines = { ...mat.defines };
+		if (want) defines["MIPMAPS"] = "";
+		else delete defines["MIPMAPS"];
+		mat.defines = defines;
+		mat.needsUpdate = true;
+	}
+	let sharedAtlasTex = packedAtlas ? makeSurfaceTex(packedAtlas.texture, "colour") : null;
+	let normalSource = options.normalAtlas ?? null;
 	const sanitizeBump = (v) => Number.isFinite(v) ? Math.max(0, v) : 1;
-	let normalTex = options.normalAtlas && packedAtlas ? makeNormalTex(options.normalAtlas) : null;
+	let normalTex = normalSource && packedAtlas ? makeSurfaceTex(normalSource, "normal") : null;
 	const flatNormalTex = makeFlatNormalTex();
 	let bumpAmount = sanitizeBump(options.bumpAmount ?? 1);
 	const bumpLightRise = options.bumpLightRise ?? tileSize * .5;
@@ -9084,7 +9344,7 @@ function createDungeonRenderer(element, game, options = {}) {
 			fragmentShader: BASIC_ATLAS_FRAG,
 			lights: true,
 			uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.lights, makeBasicAtlasUniforms({
-				atlas: sharedAtlasTex,
+				atlas: null,
 				texelSize: new THREE.Vector2(1 / canvas.width, 1 / canvas.height),
 				fogColor,
 				fogNear,
@@ -9106,6 +9366,7 @@ function createDungeonRenderer(element, game, options = {}) {
 			})]),
 			side: THREE.FrontSide
 		});
+		applyAtlasToMaterial(mat);
 		Object.assign(mat.uniforms, cellLightUniforms);
 		atlasMaterials.push(mat);
 		applyPaletteToMaterial(mat);
@@ -10710,8 +10971,10 @@ function createDungeonRenderer(element, game, options = {}) {
 		},
 		setNormalAtlas(atlas) {
 			if (!packedAtlas) return;
+			normalSource = atlas;
+			if (atlas) mipLevelCache.delete(atlas);
 			normalTex?.dispose();
-			normalTex = atlas ? makeNormalTex(atlas) : null;
+			normalTex = atlas ? makeSurfaceTex(atlas, "normal") : null;
 			for (const mat of atlasMaterials) applyNormalsToMaterial(mat);
 		},
 		setBumpAmount(amount) {
@@ -10720,6 +10983,26 @@ function createDungeonRenderer(element, game, options = {}) {
 		},
 		getBumpAmount() {
 			return bumpAmount;
+		},
+		setMipmaps(on) {
+			const next = on === true;
+			if (next === mipmaps) return;
+			mipmaps = next;
+			if (packedAtlas) {
+				const old = sharedAtlasTex;
+				sharedAtlasTex = makeSurfaceTex(packedAtlas.texture, "colour");
+				for (const mat of atlasMaterials) applyAtlasToMaterial(mat);
+				old?.dispose();
+			}
+			if (normalTex && normalSource) {
+				const old = normalTex;
+				normalTex = makeSurfaceTex(normalSource, "normal");
+				for (const mat of atlasMaterials) applyNormalsToMaterial(mat);
+				old.dispose();
+			}
+		},
+		getMipmaps() {
+			return mipmaps;
 		},
 		setCellLighting(opts) {
 			const ambient = opts?.ambient;
@@ -11814,7 +12097,7 @@ function stripNonSerializable(opts) {
 */
 function exportDungeonMap(dungeon, options) {
 	return {
-		version: "1.0.32",
+		version: "1.0.33",
 		exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 		...options.meta !== void 0 ? { meta: options.meta } : {},
 		generatorOptions: options.generatorOptions,
@@ -13939,6 +14222,6 @@ function createVoxelFluidSurface(renderer, field, options) {
 	};
 }
 //#endregion
-export { BILLBOARD_EFFECT_MAX_MARGIN, DEFAULT_FLUID_LEVELS_PER_STEP, DEFAULT_PALETTE_LEVELS, DEFAULT_STEP_HEIGHT, DEFAULT_VARIANT_PATTERN, DEFAULT_VOXEL_FOAM_FADE_MS, EASINGS, FALL_FROM_E, FALL_FROM_N, FALL_FROM_S, FALL_FROM_W, FLUID_VISIBLE_THRESHOLD, IS_BLOCKED, IS_LIGHT_PASSABLE, IS_WALKABLE, MAX_FLUID_BANDS, MAX_MASS, MAX_VOXEL_BANDS, MAX_VOXEL_FRAMES, PALETTE_CHECK_MAX_COLORS, SHEET_SCROLL_FRAMES, THEMES, THEME_KEYS, VOXEL_POUR_WIDTH, attachDecorator, attachKeybindings, attachMinimap, attachSpawner, attachSurfacePainter, bandsFromFog, buildColliderFlags, buildVariantTable, capCells, ceilingTopY, clampPaletteTolerance, colliderFlagsFromSolid, computeCellLighting, computeDoorProgress, computeFaceCorners, computeLightLevels, createDoorMesh, createDungeonRenderer, createEntity, createFactionRegistry, createFactionRegistryFromTable, createFluidField, createFluidMask, createFluidSurface, createGame, createItem, createParticleLayer, createParticleSim, createVoxelFluidSurface, createWebSocketTransport, dungeonMapFromJson, dungeonMapToJson, easeInCubic, easeInOutCubic, easeInOutQuad, easeInQuad, easeOutCubic, easeOutQuad, exportDungeonMap, findDoorCandidates, findOffPaletteColors, fluidCellAt, fluidDepthAt, fluidFieldFromDungeon, fluidLevel, generateCellularDungeon, getTheme, hasBillboardEffect, importDungeonMap, isBlockedCell, isLightPassableCell, isWalkableCell, linear, loadMultiAtlas, loadSkybox, loadTextureAtlas, loadTiledMap, makeRng, normaliseVoxelBands, normaliseVoxelFoam, packFaceTint, packedAtlasResolver, parseHexColor, parsePaletteColors, placeFluidCircle, rampColor, registerBillboardEffect, registerTheme, resolveEasing, resolvePaletteBands, resolveSprite, resolveTheme, sampleCellLighting, setCeilSkirtTiles, setCeilingHeightOffset, setCeilingPanelCount, setFloorHeightOffset, setFloorSkirtTiles, setSkyPanelCount, showInventory, spriteToUvRect, stepFluid, toFaceRotation, updateFluidMask, variantFor, wallOffDoorGroup };
+export { BILLBOARD_EFFECT_MAX_MARGIN, DEFAULT_FLUID_LEVELS_PER_STEP, DEFAULT_PALETTE_LEVELS, DEFAULT_STEP_HEIGHT, DEFAULT_VARIANT_PATTERN, DEFAULT_VOXEL_FOAM_FADE_MS, EASINGS, FALL_FROM_E, FALL_FROM_N, FALL_FROM_S, FALL_FROM_W, FLUID_VISIBLE_THRESHOLD, IS_BLOCKED, IS_LIGHT_PASSABLE, IS_WALKABLE, MAX_FLUID_BANDS, MAX_MASS, MAX_VOXEL_BANDS, MAX_VOXEL_FRAMES, PALETTE_CHECK_MAX_COLORS, SHEET_SCROLL_FRAMES, THEMES, THEME_KEYS, VOXEL_POUR_WIDTH, attachDecorator, attachKeybindings, attachMinimap, attachSpawner, attachSurfacePainter, bandsFromFog, buildColliderFlags, buildMipLevel, buildVariantTable, capCells, ceilingTopY, clampPaletteTolerance, colliderFlagsFromSolid, computeCellLighting, computeDoorProgress, computeFaceCorners, computeLightLevels, createDoorMesh, createDungeonRenderer, createEntity, createFactionRegistry, createFactionRegistryFromTable, createFluidField, createFluidMask, createFluidSurface, createGame, createItem, createParticleLayer, createParticleSim, createVoxelFluidSurface, createWebSocketTransport, dungeonMapFromJson, dungeonMapToJson, easeInCubic, easeInOutCubic, easeInOutQuad, easeInQuad, easeOutCubic, easeOutQuad, exportDungeonMap, findDoorCandidates, findOffPaletteColors, fluidCellAt, fluidDepthAt, fluidFieldFromDungeon, fluidLevel, generateCellularDungeon, getTheme, hasBillboardEffect, importDungeonMap, isBlockedCell, isLightPassableCell, isWalkableCell, linear, loadMultiAtlas, loadSkybox, loadTextureAtlas, loadTiledMap, makeRng, normaliseVoxelBands, normaliseVoxelFoam, packFaceTint, packedAtlasResolver, parseHexColor, parsePaletteColors, placeFluidCircle, rampColor, registerBillboardEffect, registerTheme, resolveEasing, resolvePaletteBands, resolveSprite, resolveTheme, sampleCellLighting, setCeilSkirtTiles, setCeilingHeightOffset, setCeilingPanelCount, setFloorHeightOffset, setFloorSkirtTiles, setSkyPanelCount, showInventory, spriteToUvRect, stepFluid, toFaceRotation, updateFluidMask, variantFor, wallOffDoorGroup };
 
 //# sourceMappingURL=atomic-core.js.map

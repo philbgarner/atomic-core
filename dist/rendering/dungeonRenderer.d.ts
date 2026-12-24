@@ -389,6 +389,16 @@ export type DungeonRendererOptions = {
      */
     bumpLightRise?: number;
     /**
+     * Sample walls, floors, ceilings, doors and layers (and their normals) from
+     * two smaller averaged levels at distance, blended between texels and
+     * levels, with up to 4 samples along the squashed direction of a surface:
+     * less shimmer, softer distant detail, in-between colours (so not for
+     * `lightingMode: 'paletteBands'`). Near texels stay nearest. Billboards and
+     * fluid are unaffected. Requires `packedAtlas`. Default: false. Change at
+     * runtime with `setMipmaps()`.
+     */
+    mipmaps?: boolean;
+    /**
      * Clock for billboard effect stacks (`ObjectPlacement.effects`), in
      * milliseconds; exposed to effect GLSL as `$time` seconds. Read once per
      * frame. Pass a pausable clock to freeze animated effects. Default
@@ -791,6 +801,14 @@ export type DungeonRenderer = {
     setBumpAmount(amount: number): void;
     /** The bump amount in effect (after clamping). */
     getBumpAmount(): number;
+    /**
+     * Turn the smaller texture levels on or off (see
+     * `DungeonRendererOptions.mipmaps`). Takes effect on the next frame; the
+     * surface shaders recompile, no geometry rebuild.
+     */
+    setMipmaps(on: boolean): void;
+    /** Whether the smaller texture levels are on. */
+    getMipmaps(): boolean;
     /**
      * Placed lights for shaded lighting. `ambient` (0..1, default 1) scales the
      * scene's ambient light; `lights` then fill in the darkness, up to full
