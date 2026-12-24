@@ -7121,7 +7121,8 @@ void main() {
 				transparent: true,
 				depthWrite: false,
 				side: three.DoubleSide,
-				lights: true
+				lights: true,
+				userData: { underwaterDepth: true }
 			});
 		}
 		/** Write every stage's on/param uniforms from its stack entry. */
@@ -7946,13 +7947,13 @@ void main() {
 		if (typeof tolerance !== "number" || !Number.isFinite(tolerance)) return 0;
 		return Math.min(255, Math.max(0, Math.round(tolerance)));
 	}
-	var VERTEX = `
+	var VERTEX$1 = `
 void main() {
   // Fullscreen triangle from the three vertex positions (-1,-1), (3,-1), (-1,3).
   gl_Position = vec4(position.xy, 0.0, 1.0);
 }
 `;
-	var FRAGMENT = `
+	var FRAGMENT$1 = `
 precision highp float;
 uniform sampler2D tFrame;
 // 256×1 RGBA8 data texture (no colour space): texel i holds palette colour i.
@@ -7991,8 +7992,8 @@ void main() {
 		paletteTex.flipY = false;
 		paletteTex.unpackAlignment = 1;
 		const material = new three.ShaderMaterial({
-			vertexShader: VERTEX,
-			fragmentShader: FRAGMENT,
+			vertexShader: VERTEX$1,
+			fragmentShader: FRAGMENT$1,
 			uniforms: {
 				tFrame: { value: null },
 				uPaletteTex: { value: paletteTex },
@@ -8053,6 +8054,230 @@ void main() {
 				frameTex?.dispose();
 				frameTex = null;
 				paletteTex.dispose();
+				material.dispose();
+				geometry.dispose();
+			}
+		};
+	}
+	//#endregion
+	//#region src/lib/rendering/underwater.ts
+	/**
+	* Underwater post-process pass: the part of the picture that is below a
+	* fluid's surface is tinted in the fluid's colour, fades into it with distance
+	* (murk) and sways slowly. Where the surface cuts through the view, a water
+	* line splits the picture.
+	*
+	* Used by `renderer.setUnderwater()`. The frame is drawn to the screen as
+	* usual and copied byte for byte (as `paletteCheck.ts` does), so pixels above
+	* the water line keep their exact bytes. The screen's depth can't be copied
+	* reliably, so the scene is drawn once more into a target with a depth texture;
+	* that happens only while some of the picture is under.
+	*
+	* Which pixels are under: an imagined lens stands {@link UNDERWATER_LENS} in
+	* front of the eye, and a pixel is under when its view ray crosses the lens
+	* below the surface.
+	*/
+	/** Distance from the eye to the imagined lens the water line is cut on, in world units. */
+	var UNDERWATER_LENS = .5;
+	/** Checks and clamps the settings; throws an `Error` for a value the pass can't draw with. */
+	function normaliseUnderwater(o) {
+		if (typeof o.surfaceY !== "number" || !Number.isFinite(o.surfaceY)) throw new Error(`setUnderwater: surfaceY must be a finite number (got ${String(o.surfaceY)}).`);
+		if (typeof o.murkDistance !== "number" || !Number.isFinite(o.murkDistance) || o.murkDistance <= 0) throw new Error(`setUnderwater: murkDistance must be a number above 0 (got ${String(o.murkDistance)}).`);
+		const strength = Number.isFinite(o.strength) ? Math.max(0, Math.min(1, o.strength)) : 0;
+		const swayPixels = Number.isFinite(o.swayPixels) ? Math.max(0, Math.min(64, o.swayPixels)) : 0;
+		return {
+			surfaceY: o.surfaceY,
+			color: o.color,
+			murkDistance: o.murkDistance,
+			strength,
+			swayPixels
+		};
+	}
+	var _corner = new three.Vector3();
+	/**
+	* Where a surface at world height `surfaceY` stands in `camera`'s view. Uses
+	* `camera.matrixWorld` as it is: call it after the camera's matrices are updated.
+	*/
+	function underwaterState(camera, surfaceY) {
+		const tan = Math.tan(three.MathUtils.degToRad(camera.fov) / 2) / camera.zoom;
+		let under = 0;
+		for (const sx of [-1, 1]) for (const sy of [-1, 1]) {
+			_corner.set(sx * tan * camera.aspect, sy * tan, -1).multiplyScalar(UNDERWATER_LENS).applyMatrix4(camera.matrixWorld);
+			if (_corner.y < surfaceY) under++;
+		}
+		return under === 0 ? "above" : under === 4 ? "below" : "split";
+	}
+	var VERTEX = `
+void main() {
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}
+`;
+	var FRAGMENT = `
+uniform sampler2D tFrame;
+uniform sampler2D tDepth;
+uniform vec2 uSize;
+uniform vec2 uTan;        // half the view at distance 1: x, y
+uniform vec2 uNearFar;
+uniform mat4 uCamera;     // camera.matrixWorld
+uniform float uLens;
+uniform float uSurfaceY;
+uniform vec3 uColor;      // sRGB bytes / 255: blended with the frame's raw bytes
+uniform float uMurk;
+uniform float uStrength;
+uniform float uSway;
+uniform float uPhase;
+
+vec3 rayAt(vec2 px) {
+  return vec3((px / uSize * 2.0 - 1.0) * uTan, -1.0);
+}
+bool under(vec2 px) {
+  return (uCamera * vec4(rayAt(px) * uLens, 1.0)).y < uSurfaceY;
+}
+void main() {
+  vec2 px = gl_FragCoord.xy;
+  vec4 plain = texelFetch(tFrame, ivec2(px), 0);
+  if (!under(px)) {
+    gl_FragColor = plain;
+    return;
+  }
+  vec2 at = px;
+  at.x += floor(sin(px.y * 0.06 + uPhase) * uSway * uStrength + 0.5);
+  if (at.x < 0.0 || at.x >= uSize.x || !under(at)) at = px;
+
+  vec3 frame = texelFetch(tFrame, ivec2(at), 0).rgb;
+  float depth = texelFetch(tDepth, ivec2(at), 0).r;
+  float n = uNearFar.x;
+  float f = uNearFar.y;
+  // Nothing drawn, or the sky: as far as it gets.
+  float dist = depth >= 1.0 ? 1e9 : n * f / (f - (f - n) * depth) * length(rayAt(at));
+  float murk = clamp(dist / uMurk, 0.0, 1.0);
+  vec3 color = mix(frame, uColor, uStrength * (0.35 + 0.65 * murk));
+  // The water line: the first row of pixels under it.
+  if (!under(px + vec2(0.0, 1.0)) || !under(px + vec2(1.0, 0.0)) || !under(px - vec2(1.0, 0.0)) || !under(px - vec2(0.0, 1.0)))
+    color = mix(color, mix(uColor, vec3(1.0), 0.5), uStrength);
+  gl_FragColor = vec4(color, plain.a);
+}
+`;
+	/** Build the pass. `options` must be valid (see {@link normaliseUnderwater}). */
+	function createUnderwaterPass(options) {
+		const material = new three.ShaderMaterial({
+			vertexShader: VERTEX,
+			fragmentShader: FRAGMENT,
+			uniforms: {
+				tFrame: { value: null },
+				tDepth: { value: null },
+				uSize: { value: new three.Vector2(1, 1) },
+				uTan: { value: new three.Vector2(1, 1) },
+				uNearFar: { value: new three.Vector2(.1, 100) },
+				uCamera: { value: new three.Matrix4() },
+				uLens: { value: UNDERWATER_LENS },
+				uSurfaceY: { value: 0 },
+				uColor: { value: new three.Vector3() },
+				uMurk: { value: 1 },
+				uStrength: { value: 0 },
+				uSway: { value: 0 },
+				uPhase: { value: 0 }
+			},
+			depthTest: false,
+			depthWrite: false,
+			toneMapped: false,
+			fog: false
+		});
+		const u = material.uniforms;
+		const geometry = new three.BufferGeometry();
+		geometry.setAttribute("position", new three.Float32BufferAttribute([
+			-1,
+			-1,
+			0,
+			3,
+			-1,
+			0,
+			-1,
+			3,
+			0
+		], 3));
+		const mesh = new three.Mesh(geometry, material);
+		mesh.frustumCulled = false;
+		const blitScene = new three.Scene();
+		blitScene.add(mesh);
+		const blitCamera = new three.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+		const color = new three.Color();
+		let frameTex = null;
+		let depthTarget = null;
+		function set(o) {
+			u.uSurfaceY.value = o.surfaceY;
+			u.uMurk.value = o.murkDistance;
+			u.uStrength.value = o.strength;
+			u.uSway.value = o.swayPixels;
+			color.set(o.color).getRGB(color, three.SRGBColorSpace);
+			u.uColor.value.set(color.r, color.g, color.b);
+		}
+		set(options);
+		function resize(width, height) {
+			if (frameTex && frameTex.image.width === width && frameTex.image.height === height) return;
+			frameTex?.dispose();
+			depthTarget?.dispose();
+			depthTarget?.depthTexture?.dispose();
+			frameTex = new three.FramebufferTexture(width, height);
+			const depth = new three.DepthTexture(width, height, three.UnsignedIntType);
+			depth.minFilter = three.NearestFilter;
+			depth.magFilter = three.NearestFilter;
+			depthTarget = new three.WebGLRenderTarget(width, height, {
+				minFilter: three.NearestFilter,
+				magFilter: three.NearestFilter,
+				generateMipmaps: false,
+				depthTexture: depth
+			});
+			u.tFrame.value = frameTex;
+			u.tDepth.value = depth;
+			u.uSize.value.set(width, height);
+		}
+		/** The scene's depth. Billboards don't write theirs in the normal draw (`userData.underwaterDepth`), so they do here. */
+		function drawDepth(renderer, scene, camera) {
+			const switched = [];
+			scene.traverseVisible((o) => {
+				const m = o.material;
+				if (!m) return;
+				for (const mat of Array.isArray(m) ? m : [m]) if (mat.userData.underwaterDepth && !mat.depthWrite) {
+					mat.depthWrite = true;
+					switched.push(mat);
+				}
+			});
+			const prevTarget = renderer.getRenderTarget();
+			const prevAutoClear = renderer.autoClear;
+			try {
+				renderer.autoClear = true;
+				renderer.setRenderTarget(depthTarget);
+				renderer.render(scene, camera);
+			} finally {
+				renderer.setRenderTarget(prevTarget);
+				renderer.autoClear = prevAutoClear;
+				for (const mat of switched) mat.depthWrite = false;
+			}
+		}
+		return {
+			apply(renderer, scene, camera, width, height, timeMs) {
+				if (underwaterState(camera, u.uSurfaceY.value) === "above") return;
+				resize(width, height);
+				drawDepth(renderer, scene, camera);
+				renderer.copyFramebufferToTexture(frameTex);
+				const tan = Math.tan(three.MathUtils.degToRad(camera.fov) / 2) / camera.zoom;
+				u.uTan.value.set(tan * camera.aspect, tan);
+				u.uNearFar.value.set(camera.near, camera.far);
+				u.uCamera.value.copy(camera.matrixWorld);
+				u.uPhase.value = timeMs * .0015 % (Math.PI * 2);
+				const prevAutoClear = renderer.autoClear;
+				renderer.autoClear = false;
+				renderer.render(blitScene, blitCamera);
+				renderer.autoClear = prevAutoClear;
+			},
+			set,
+			dispose() {
+				frameTex?.dispose();
+				frameTex = null;
+				depthTarget?.depthTexture?.dispose();
+				depthTarget?.dispose();
+				depthTarget = null;
 				material.dispose();
 				geometry.dispose();
 			}
@@ -8862,17 +9087,30 @@ void main() {
 		}
 		if (options.paletteCheck) setPaletteCheckImpl(options.paletteCheck.palette, options.paletteCheck.tolerance);
 		const paletteBufSize = new three.Vector2();
+		let underwaterPass = null;
+		function setUnderwaterImpl(o) {
+			const next = o === null ? null : normaliseUnderwater(o);
+			if (!next || next.strength === 0) {
+				underwaterPass?.dispose();
+				underwaterPass = null;
+			} else if (underwaterPass) underwaterPass.set(next);
+			else underwaterPass = createUnderwaterPass(next);
+		}
 		/**
-		* Draw one frame: the level scene, the palette check pass (when on), then
-		* `overlayScene` (when it has anything and `withOverlay`).
+		* Draw one frame: the level scene and the palette check pass (when on), then,
+		* when `live`, the underwater pass (when on) and `overlayScene` (when it has anything).
 		*/
-		function renderFrame(withOverlay) {
+		function renderFrame(live) {
 			glRenderer.render(scene, camera);
 			if (paletteCheckPass) {
 				glRenderer.getDrawingBufferSize(paletteBufSize);
 				paletteCheckPass.apply(glRenderer, paletteBufSize.x, paletteBufSize.y);
 			}
-			if (withOverlay && overlayScene.children.length > 0) {
+			if (live && underwaterPass) {
+				glRenderer.getDrawingBufferSize(paletteBufSize);
+				underwaterPass.apply(glRenderer, scene, camera, paletteBufSize.x, paletteBufSize.y, effectClock());
+			}
+			if (live && overlayScene.children.length > 0) {
 				const prevAutoClear = glRenderer.autoClear;
 				glRenderer.autoClear = false;
 				glRenderer.render(overlayScene, camera);
@@ -10994,6 +11232,9 @@ void main() {
 			setPaletteCheck(palette, tolerance) {
 				setPaletteCheckImpl(palette, tolerance);
 			},
+			setUnderwater(o) {
+				setUnderwaterImpl(o);
+			},
 			setNormalAtlas(atlas) {
 				if (!packedAtlas) return;
 				normalSource = atlas;
@@ -11060,6 +11301,8 @@ void main() {
 				particleLayer.dispose();
 				paletteCheckPass?.dispose();
 				paletteCheckPass = null;
+				underwaterPass?.dispose();
+				underwaterPass = null;
 				orbitControls?.dispose();
 				orbitControls = null;
 				ro.disconnect();
@@ -12122,7 +12365,7 @@ void main() {
 	*/
 	function exportDungeonMap(dungeon, options) {
 		return {
-			version: "1.0.33",
+			version: "1.0.34",
 			exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...options.meta !== void 0 ? { meta: options.meta } : {},
 			generatorOptions: options.generatorOptions,
@@ -13270,6 +13513,8 @@ uniform float uVoxelShade;
 uniform sampler2D uCellLight;
 uniform vec2 uCellLightGrid;
 uniform float uCellAmbient;
+// Fragments nearer than this (straight ahead) are left out (setLensCut).
+uniform float uLensCut;
 
 varying vec2 vUv;
 varying vec3 vColor;
@@ -13287,6 +13532,10 @@ varying vec2 vCellLightUv;
 ${CELL_LIGHT_GLSL}
 void main() {
   if (vKind < -0.5) discard;
+  // 1 / gl_FragCoord.w is the distance straight ahead.
+  if (gl_FragCoord.w * uLensCut > 1.0) discard;
+  // Seen from inside the fluid, a side against a wall would hide the wall.
+  if (uLensCut > 0.0 && vKind > 1.1 && vKind < 1.5) discard;
   vec3 color;
   float alpha;
   bool hasRect = vFoamRect.z > 0.0 && uHasAtlas > 0.5;
@@ -13359,6 +13608,8 @@ void main() {
 		0,
 		0
 	];
+	/** aKind of a side against a solid cell: drawn like a plain side (1), left out while a lens cut is set. */
+	var KIND_WALL_SIDE = 1.25;
 	/**
 	* Adds a voxel fluid surface to `renderer.scene` for `field` (see the file
 	* header). Cell (x, z) covers `[x*tileSize, (x+1)*tileSize] x
@@ -13637,7 +13888,8 @@ void main() {
 			uFogNear: { value: options.fogNear ?? tileSize * 6 },
 			uFogFar: { value: options.fogFar ?? tileSize * 16 },
 			uVoxelShade: { value: 1 },
-			uTime: { value: 0 }
+			uTime: { value: 0 },
+			uLensCut: { value: 0 }
 		};
 		const material = new three.ShaderMaterial({
 			vertexShader: VOXEL_VERT,
@@ -14080,7 +14332,7 @@ void main() {
 					], q * 12);
 					for (let v = 0; v < 4; v++) {
 						const k = q * 4 + v;
-						kinds[k] = 1;
+						kinds[k] = nb < 0 ? KIND_WALL_SIDE : 1;
 						shades[k] = 1;
 						colors[k * 3] = sr;
 						colors[k * 3 + 1] = sg;
@@ -14233,6 +14485,9 @@ void main() {
 				ownUniforms.uFogNear.value = near;
 				ownUniforms.uFogFar.value = far;
 			},
+			setLensCut(distance) {
+				ownUniforms.uLensCut.value = Number.isFinite(distance) ? Math.max(0, distance) : 0;
+			},
 			setSurfaceLight(value) {
 				ownUniforms.uSurfaceLight.value = value;
 			},
@@ -14270,6 +14525,7 @@ void main() {
 	exports.SHEET_SCROLL_FRAMES = SHEET_SCROLL_FRAMES;
 	exports.THEMES = THEMES;
 	exports.THEME_KEYS = THEME_KEYS;
+	exports.UNDERWATER_LENS = UNDERWATER_LENS;
 	exports.VOXEL_POUR_WIDTH = VOXEL_POUR_WIDTH;
 	exports.attachDecorator = attachDecorator;
 	exports.attachKeybindings = attachKeybindings;
@@ -14355,6 +14611,7 @@ void main() {
 	exports.spriteToUvRect = spriteToUvRect;
 	exports.stepFluid = stepFluid;
 	exports.toFaceRotation = toFaceRotation;
+	exports.underwaterState = underwaterState;
 	exports.updateFluidMask = updateFluidMask;
 	exports.variantFor = variantFor;
 	exports.wallOffDoorGroup = wallOffDoorGroup;

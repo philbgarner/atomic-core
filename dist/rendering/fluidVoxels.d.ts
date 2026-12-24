@@ -136,6 +136,15 @@ export interface VoxelFluidSurfaceHandle {
     setPours(pours: readonly VoxelPour[] | null): void;
     /** Sets the surface's fog, normally the same values given to the renderer. */
     setFog(color: THREE.ColorRepresentation, near: number, far: number): void;
+    /**
+     * Leaves out the parts of the surface nearer to the camera than `distance`
+     * (measured straight ahead, world units; 0 = nothing, the default). Set it to
+     * `UNDERWATER_LENS` while `renderer.setUnderwater()` is on, so no surface
+     * stands between the eye and the lens the water line is cut on. While it is
+     * above 0, the sides against solid cells are left out too: they are only seen
+     * from inside the fluid, where they would hide the walls.
+     */
+    setLensCut(distance: number): void;
     /** Sets the fixed surface light multiplier. */
     setSurfaceLight(value: number): void;
     /** Removes the mesh and disposes its geometry, material and atlas texture. */

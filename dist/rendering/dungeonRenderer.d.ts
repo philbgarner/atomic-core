@@ -6,6 +6,7 @@ import { CellLight } from './cellLighting';
 import { LightingMode, LightSource, PaletteBandsOptions, PaletteCheckResult } from './paletteBands';
 import { EmitterHandle, ParticleEmitterSpec } from './particles';
 import { PaletteCheckOptions } from './paletteCheck';
+import { UnderwaterOptions } from './underwater';
 import { SkyboxOptions } from './skybox';
 import { DoorRecord } from '../dungeon/doors';
 import { EasingName, EasingFn } from '../animations/easing';
@@ -39,6 +40,7 @@ export type { LightingMode, LightSource, LightDistanceMetric, PaletteBandsOption
 export type { SpriteMap } from './billboardSprites';
 export type { EmitterHandle, ParticleEmitterSpec } from './particles';
 export type { PaletteCheckOptions } from './paletteCheck';
+export type { UnderwaterOptions, UnderwaterState } from './underwater';
 export type { SkyboxFaces, SkyboxOptions } from './skybox';
 /**
  * Information about a dungeon cell returned by mouse interaction callbacks.
@@ -769,7 +771,7 @@ export type DungeonRenderer = {
      * Dev tool: render a frame and count pixels whose colour isn't in
      * `palette` (CSS colour strings or `0xRRGGBB` numbers). Useful for
      * checking that `'paletteBands'` output obeys the art palette. Reads back
-     * the frame without `overlayScene`. While the palette check pass is on it
+     * the frame without `overlayScene` and the underwater pass. While the palette check pass is on it
      * reads the checked image, so its magenta pixels count as off-palette
      * (unless `palette` contains `#ff00ff`).
      */
@@ -787,6 +789,21 @@ export type DungeonRenderer = {
      * is left unchanged). See {@link PaletteCheckOptions}.
      */
     setPaletteCheck(palette: (string | number)[] | null, tolerance?: number): void;
+    /**
+     * Draw the part of the picture below `surfaceY` as if seen from under water
+     * (tint, murk with distance, slow sway, a water line where the surface cuts
+     * the view), or stop with `null` or a `strength` of 0. Runs after the palette
+     * check and before `overlayScene`; its colours aren't checked, and
+     * `validatePalette()` reads the frame without it. The sway runs on
+     * `effectClock`. While any pixel is under, the scene is drawn a second time
+     * for its depth; otherwise an idle pass costs nothing, and off releases its
+     * GPU resources. Clicks and picking ignore the sway. Works out nothing about
+     * fluid by itself: give it the surface's height at the camera, and set the
+     * voxel fluid surface's `setLensCut(UNDERWATER_LENS)` meanwhile. Throws an
+     * `Error` for a `surfaceY` that isn't finite or a `murkDistance` that isn't
+     * above 0 (the current setting stays).
+     */
+    setUnderwater(options: UnderwaterOptions | null): void;
     /**
      * Replace the bump normal atlas (see `DungeonRendererOptions.normalAtlas`),
      * or pass `null` to turn normal mapping off. Updates every atlas material;

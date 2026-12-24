@@ -26,6 +26,8 @@ export type { LightingMode, LightDistanceMetric, LightSource, PaletteBandsOption
 export type { BillboardPalette, BillboardPlacementOffset } from './rendering/billboardSprites';
 export { parsePaletteColors, clampPaletteTolerance, PALETTE_CHECK_MAX_COLORS } from './rendering/paletteCheck';
 export type { PaletteCheckOptions } from './rendering/paletteCheck';
+export { UNDERWATER_LENS, underwaterState } from './rendering/underwater';
+export type { UnderwaterOptions, UnderwaterState } from './rendering/underwater';
 export { createParticleSim, createParticleLayer, rampColor, parseHexColor } from './rendering/particles';
 export type { ParticleEmitterSpec, EmitterHandle, ParticleVec, ParticlePoint, ParticleView, ParticleSim, ParticleLayer, ParticleLayerOptions, ParticleLighting } from './rendering/particles';
 export { createWebSocketTransport } from './transport/websocket';
