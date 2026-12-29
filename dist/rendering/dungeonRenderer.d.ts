@@ -161,11 +161,21 @@ export type DungeonRendererOptions = {
      * every solid and non-sky open cell gets a cap. A cell's `top` paint
      * stacks over it (its first tile replaces the default as the base). Caps
      * are one-sided, so they are never seen from inside the level.
+     *
+     * Where a cap stands higher than what is beside it, its upright sides are
+     * drawn in the cell's wall texture. Solid cells with a `topHeight` of their
+     * own have sides with or without a cap.
      */
     topTile?: string | number;
     /**
+     * Also draw the sides of solid cells that have neither a cap nor a
+     * `topHeight`, for a host that covers them itself (an editor's lids).
+     * Default: `false`.
+     */
+    allTopSides?: boolean;
+    /**
      * Which top caps are drawn: `solid` (caps on solid cells) and `open`
-     * (caps over open cells' ceilings). Both default to `true`. Change at
+     * (caps over open cells' ceilings), each with their sides. Both default to `true`. Change at
      * runtime with `setTopVisibility()`; the setting survives rebuilds.
      */
     topVisibility?: TopVisibility;
@@ -637,7 +647,7 @@ export type DungeonRenderer = {
     }): void;
     /**
      * Show or hide the cell top caps (see `DungeonRendererOptions.topTile`):
-     * `solid` for caps on solid cells, `open` for caps over open cells.
+     * `solid` for caps on solid cells, `open` for caps over open cells, each with their sides.
      * Omitted fields keep their current value. Stored, so rebuilds keep it; no
      * rebuild needed. Hidden caps are not pickable.
      */

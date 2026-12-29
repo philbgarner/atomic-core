@@ -3307,7 +3307,8 @@ function makeDungeonHandle(internal) {
 				wallRotation: 0,
 				ceilRotation: 0,
 				top: [],
-				topRotation: 0
+				topRotation: 0,
+				topHeight: null
 			});
 		},
 		set(x, y, spriteName, options) {
@@ -6483,7 +6484,8 @@ function ceilingTopY(ceilVal, ceilingH, offsetStep) {
 * - A solid cell gets a cap at the highest ceiling among its in-bounds open
 *   N/S/W/E neighbours (an open-sky neighbour counts as `ceilingH`: its wall
 *   still rises to the rim), or at `ceilingH` when it has no open neighbour.
-*   From straight down this lines up with the tops of its walls.
+*   From straight down this lines up with the tops of its walls. A solid cell
+*   with its own `topHeight` sits there instead, whatever is beside it.
 * - Only cells where `hasTop(cx, cz)` is true are returned.
 *
 * @param width     Grid width in cells.
@@ -6494,8 +6496,12 @@ function ceilingTopY(ceilVal, ceilingH, offsetStep) {
 * @param hasTop    Whether a cell draws a cap at all.
 * @param ceilingH  Base ceiling height (world units).
 * @param offsetStep World units per offset step.
+* @param topHeight A solid cell's own cap height in offset steps, signed like
+*                  `CellData.ceilingHeightOffset` (0 = `ceilingH`, above 0 is
+*                  lower, below 0 higher), or null/undefined for the automatic
+*                  height. Never called for open cells.
 */
-function capCells(width, height, solid, ceilOff, hasTop, ceilingH, offsetStep) {
+function capCells(width, height, solid, ceilOff, hasTop, ceilingH, offsetStep, topHeight) {
 	const out = {
 		solid: [],
 		open: []
@@ -6539,6 +6545,8 @@ function capCells(width, height, solid, ceilOff, hasTop, ceilingH, offsetStep) {
 			}
 		}
 		if (y === -Infinity) y = ceilingH;
+		const own = topHeight?.(cx, cz);
+		if (typeof own === "number" && Number.isFinite(own)) y = ceilingTopY(128 + own, ceilingH, offsetStep);
 		out.solid.push({
 			cx,
 			cz,
@@ -6546,6 +6554,73 @@ function capCells(width, height, solid, ceilOff, hasTop, ceilingH, offsetStep) {
 			lightDx,
 			lightDz
 		});
+	}
+	return out;
+}
+var SIDES = [
+	[
+		"north",
+		0,
+		-1
+	],
+	[
+		"south",
+		0,
+		1
+	],
+	[
+		"west",
+		-1,
+		0
+	],
+	[
+		"east",
+		1,
+		0
+	]
+];
+/**
+* The sides that show where a cap stands higher than what is beside it, like
+* the skirts of a floor step. Each faces the lower cell.
+*
+* - A solid cell has one toward every lower neighbour, from the top of what is
+*   already drawn there (`wallTopY` for an open cell: its walls and ceiling;
+*   the cap height for a solid one) up to its own cap.
+* - An open cell has one only toward a lower solid neighbour. Between two open
+*   cells the ceiling skirt is there already.
+* - At the grid's edge what is outside counts as `outsideY`.
+*
+* `capY` gives a cell's cap height whether or not it draws a cap (null = open
+* sky), and `hasSides` whether a cell draws its sides.
+*/
+function capSides(width, height, solid, capY, wallTopY, hasSides, outsideY) {
+	const out = {
+		solid: [],
+		open: []
+	};
+	const isSolid = (cx, cz) => (solid[cz * width + cx] ?? 0) > 0;
+	for (let cz = 0; cz < height; cz++) for (let cx = 0; cx < width; cx++) {
+		if (!hasSides(cx, cz)) continue;
+		const y1 = capY(cx, cz);
+		if (y1 === null) continue;
+		const own = isSolid(cx, cz);
+		for (const [dir, dx, dz] of SIDES) {
+			const nx = cx + dx;
+			const nz = cz + dz;
+			let y0 = outsideY;
+			if (nx >= 0 && nz >= 0 && nx < width && nz < height) if (isSolid(nx, nz)) y0 = capY(nx, nz) ?? outsideY;
+			else if (own) y0 = wallTopY(nx, nz);
+			else continue;
+			if (y1 - y0 > .001) (own ? out.solid : out.open).push({
+				cx,
+				cz,
+				dir,
+				dx,
+				dz,
+				y0,
+				y1
+			});
+		}
 	}
 	return out;
 }
@@ -9645,10 +9720,13 @@ function createDungeonRenderer(element, game, options = {}) {
 	let ceilingPanelMesh = null;
 	let capSolidMesh = null;
 	let capOpenMesh = null;
+	let capSolidSideMesh = null;
+	let capOpenSideMesh = null;
 	let dungeonBuilt = false;
 	let builtRotations = /* @__PURE__ */ new Map();
 	const HAS_TOP_BIT = 256;
 	let builtTopBase = /* @__PURE__ */ new Map();
+	let builtTopHeight = /* @__PURE__ */ new Map();
 	let rotationRebuildQueued = false;
 	let rendererDestroyed = false;
 	let floorCellMap = [];
@@ -9662,6 +9740,8 @@ function createDungeonRenderer(element, game, options = {}) {
 	let ceilingPanelCellMap = [];
 	let capSolidCellMap = [];
 	let capOpenCellMap = [];
+	let capSolidSideCellMap = [];
+	let capOpenSideCellMap = [];
 	const meshToCellMap = /* @__PURE__ */ new Map();
 	const managedLights = /* @__PURE__ */ new Set();
 	const layerEntries = [];
@@ -9818,10 +9898,12 @@ function createDungeonRenderer(element, game, options = {}) {
 		const paintMap = game.dungeon.paintMap;
 		builtRotations = /* @__PURE__ */ new Map();
 		builtTopBase = /* @__PURE__ */ new Map();
+		builtTopHeight = /* @__PURE__ */ new Map();
 		for (const [key, p] of paintMap) {
 			const packed = paintRotation(p, "floor") | paintRotation(p, "wall") << 2 | paintRotation(p, "ceil") << 4 | paintRotation(p, "top") << 6 | (p.top?.length ? HAS_TOP_BIT : 0);
 			if (packed !== 0) builtRotations.set(key, packed);
 			if (p.top?.length) builtTopBase.set(key, p.top[0]);
+			if (p.topHeight != null) builtTopHeight.set(key, p.topHeight);
 		}
 		function cellPaint(cx, cz) {
 			return paintMap.get(`${cx},${cz}`);
@@ -9837,6 +9919,8 @@ function createDungeonRenderer(element, game, options = {}) {
 		ceilingPanelCellMap = [];
 		capSolidCellMap = [];
 		capOpenCellMap = [];
+		capSolidSideCellMap = [];
+		capOpenSideCellMap = [];
 		const floors = [];
 		const ceils = [];
 		const walls = [];
@@ -10288,7 +10372,9 @@ function createDungeonRenderer(element, game, options = {}) {
 			scene.add(ceilingPanelMesh);
 			meshToCellMap.set(ceilingPanelMesh, ceilingPanelCellMap);
 		}
-		const caps = capCells(width, height, solid, ceilOffData, (x, z) => topId !== null || !!cellPaint(x, z)?.top?.length, ceilingH, offsetStep);
+		const hasTop = (x, z) => topId !== null || !!cellPaint(x, z)?.top?.length;
+		const ownTopHeight = (x, z) => cellPaint(x, z)?.topHeight;
+		const caps = capCells(width, height, solid, ceilOffData, hasTop, ceilingH, offsetStep, ownTopHeight);
 		function buildCapMesh(list, cellMap, visible) {
 			if (list.length === 0) return null;
 			const mats = [];
@@ -10321,6 +10407,53 @@ function createDungeonRenderer(element, game, options = {}) {
 		}
 		capSolidMesh = buildCapMesh(caps.solid, capSolidCellMap, topVis.solid);
 		capOpenMesh = buildCapMesh(caps.open, capOpenCellMap, topVis.open);
+		const allCaps = capCells(width, height, solid, ceilOffData, () => true, ceilingH, offsetStep, ownTopHeight);
+		const capYs = /* @__PURE__ */ new Map();
+		for (const c of [...allCaps.solid, ...allCaps.open]) capYs.set(c.cz * width + c.cx, c.y);
+		const wallTopY = (x, z) => {
+			const i = z * width + x;
+			const low = Math.min(0, ((floorOffData?.[i] ?? 128) - 128) * offsetStep);
+			const ceil = ceilOffData?.[i] ?? 128;
+			if (ceil !== 0) return Math.max(low + ceilingH, ceilingTopY(ceil, ceilingH, offsetStep));
+			const sky = skyPanelCountData?.[i] ?? 0;
+			return Math.max(ceilingH, sky > 0 ? low + tileSize * (1 + sky) : 0);
+		};
+		const sides = capSides(width, height, solid, (x, z) => capYs.get(z * width + x) ?? null, wallTopY, (x, z) => hasTop(x, z) || isSolid(x, z) && (options.allTopSides === true || ownTopHeight(x, z) != null), ceilingH);
+		function buildCapSideMesh(list, cellMap, visible) {
+			if (list.length === 0) return null;
+			const mats = [];
+			const rects = [];
+			const rots = [];
+			const scales = [];
+			const normals = [];
+			for (const s of list) {
+				const face = spec(wallTiles, s.dz < 0 ? "south" : s.dz > 0 ? "north" : s.dx < 0 ? "east" : "west", wallId);
+				const rect = getUvRect(resolveTile(face.tile, resolver));
+				const mx = (s.cx + .5 + s.dx / 2) * tileSize;
+				const mz = (s.cz + .5 + s.dz / 2) * tileSize;
+				const ry = Math.atan2(s.dx, s.dz);
+				for (let y = s.y0; s.y1 - y > .001; y += tileSize) {
+					const h = Math.min(tileSize, s.y1 - y);
+					mats.push(makeFaceMatrix(mx, y + h / 2, mz, 0, ry, 0, tileSize, h));
+					rects.push(rect);
+					rots.push(face.rotation ?? 0);
+					scales.push(h / tileSize);
+					normals.push(s.dx, s.dz);
+					cellMap.push({
+						cx: s.cx,
+						cz: s.cz
+					});
+				}
+			}
+			const [cxs, czs] = cellArrays(cellMap);
+			const mesh = buildInstancedMesh(mats, rects, wallMat, !!packedAtlas, void 0, rots, scales, cxs, czs, void 0, new Float32Array(normals));
+			mesh.visible = visible;
+			scene.add(mesh);
+			meshToCellMap.set(mesh, cellMap);
+			return mesh;
+		}
+		capSolidSideMesh = buildCapSideMesh(sides.solid, capSolidSideCellMap, topVis.solid);
+		capOpenSideMesh = buildCapSideMesh(sides.open, capOpenSideCellMap, topVis.open);
 		rebuildOverlayTexture(width, height);
 		syncOverlayUniforms(width, height);
 		syncSkirtLookupUniforms();
@@ -10790,7 +10923,9 @@ function createDungeonRenderer(element, game, options = {}) {
 			skyPanelMesh,
 			ceilingPanelMesh,
 			capSolidMesh,
-			capOpenMesh
+			capOpenMesh,
+			capSolidSideMesh,
+			capOpenSideMesh
 		].filter((m) => m !== null && m.visible);
 		if (pickable.length === 0) return null;
 		const hit = raycaster.intersectObjects([
@@ -10853,7 +10988,7 @@ function createDungeonRenderer(element, game, options = {}) {
 		updateOverlayCell(e.x, e.z, e);
 		if (!dungeonBuilt) return;
 		const built = builtRotations.get(`${e.x},${e.z}`) ?? 0;
-		if (!(e.floorRotation !== void 0 && (e.floorRotation & 3) !== (built & 3) || e.wallRotation !== void 0 && (e.wallRotation & 3) !== (built >> 2 & 3) || e.ceilRotation !== void 0 && (e.ceilRotation & 3) !== (built >> 4 & 3) || e.topRotation !== void 0 && (e.topRotation & 3) !== (built >> 6 & 3) || e.top !== void 0 && (!!e.top.length !== ((built & HAS_TOP_BIT) !== 0) || e.top.length > 0 && e.top[0] !== builtTopBase.get(`${e.x},${e.z}`))) || rotationRebuildQueued) return;
+		if (!(e.floorRotation !== void 0 && (e.floorRotation & 3) !== (built & 3) || e.wallRotation !== void 0 && (e.wallRotation & 3) !== (built >> 2 & 3) || e.ceilRotation !== void 0 && (e.ceilRotation & 3) !== (built >> 4 & 3) || e.topRotation !== void 0 && (e.topRotation & 3) !== (built >> 6 & 3) || e.top !== void 0 && (!!e.top.length !== ((built & HAS_TOP_BIT) !== 0) || e.top.length > 0 && e.top[0] !== builtTopBase.get(`${e.x},${e.z}`)) || e.topHeight !== void 0 && (e.topHeight ?? void 0) !== builtTopHeight.get(`${e.x},${e.z}`)) || rotationRebuildQueued) return;
 		rotationRebuildQueued = true;
 		queueMicrotask(() => {
 			if (!rotationRebuildQueued || rendererDestroyed) return;
@@ -10900,12 +11035,14 @@ function createDungeonRenderer(element, game, options = {}) {
 			skyPanelMesh,
 			ceilingPanelMesh,
 			capSolidMesh,
-			capOpenMesh
+			capOpenMesh,
+			capSolidSideMesh,
+			capOpenSideMesh
 		]) if (mesh) {
 			scene.remove(mesh);
 			mesh.geometry.dispose();
 		}
-		floorMesh = ceilMesh = wallMesh = floorEdgeMesh = ceilEdgeMesh = floorWallSkirtMesh = ceilWallSkirtMesh = skyPanelMesh = ceilingPanelMesh = capSolidMesh = capOpenMesh = null;
+		floorMesh = ceilMesh = wallMesh = floorEdgeMesh = ceilEdgeMesh = floorWallSkirtMesh = ceilWallSkirtMesh = skyPanelMesh = ceilingPanelMesh = capSolidMesh = capOpenMesh = capSolidSideMesh = capOpenSideMesh = null;
 		meshToCellMap.clear();
 		for (const entry of layerEntries) if (entry.holder.mesh) {
 			scene.remove(entry.holder.mesh);
@@ -11069,6 +11206,8 @@ function createDungeonRenderer(element, game, options = {}) {
 			if (typeof v?.open === "boolean") topVis.open = v.open;
 			if (capSolidMesh) capSolidMesh.visible = topVis.solid;
 			if (capOpenMesh) capOpenMesh.visible = topVis.open;
+			if (capSolidSideMesh) capSolidSideMesh.visible = topVis.solid;
+			if (capOpenSideMesh) capOpenSideMesh.visible = topVis.open;
 		},
 		setOutsideLight(opts) {
 			if (opts.brightness !== void 0 && skyPanelMat instanceof THREE.ShaderMaterial) skyPanelMat.uniforms["uSurfaceLight"].value = opts.brightness;
@@ -12340,7 +12479,7 @@ function stripNonSerializable(opts) {
 */
 function exportDungeonMap(dungeon, options) {
 	return {
-		version: "1.0.34",
+		version: "1.0.35",
 		exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
 		...options.meta !== void 0 ? { meta: options.meta } : {},
 		generatorOptions: options.generatorOptions,
@@ -14477,6 +14616,6 @@ function createVoxelFluidSurface(renderer, field, options) {
 	};
 }
 //#endregion
-export { BILLBOARD_EFFECT_MAX_MARGIN, DEFAULT_FLUID_LEVELS_PER_STEP, DEFAULT_PALETTE_LEVELS, DEFAULT_STEP_HEIGHT, DEFAULT_VARIANT_PATTERN, DEFAULT_VOXEL_FOAM_FADE_MS, EASINGS, FALL_FROM_E, FALL_FROM_N, FALL_FROM_S, FALL_FROM_W, FLUID_VISIBLE_THRESHOLD, IS_BLOCKED, IS_LIGHT_PASSABLE, IS_WALKABLE, MAX_FLUID_BANDS, MAX_MASS, MAX_VOXEL_BANDS, MAX_VOXEL_FRAMES, PALETTE_CHECK_MAX_COLORS, SHEET_SCROLL_FRAMES, THEMES, THEME_KEYS, UNDERWATER_LENS, VOXEL_POUR_WIDTH, attachDecorator, attachKeybindings, attachMinimap, attachSpawner, attachSurfacePainter, bandsFromFog, buildColliderFlags, buildMipLevel, buildVariantTable, capCells, ceilingTopY, clampPaletteTolerance, colliderFlagsFromSolid, computeCellLighting, computeDoorProgress, computeFaceCorners, computeLightLevels, createDoorMesh, createDungeonRenderer, createEntity, createFactionRegistry, createFactionRegistryFromTable, createFluidField, createFluidMask, createFluidSurface, createGame, createItem, createParticleLayer, createParticleSim, createVoxelFluidSurface, createWebSocketTransport, dungeonMapFromJson, dungeonMapToJson, easeInCubic, easeInOutCubic, easeInOutQuad, easeInQuad, easeOutCubic, easeOutQuad, exportDungeonMap, findDoorCandidates, findOffPaletteColors, fluidCellAt, fluidDepthAt, fluidFieldFromDungeon, fluidLevel, generateCellularDungeon, getTheme, hasBillboardEffect, importDungeonMap, isBlockedCell, isLightPassableCell, isWalkableCell, linear, loadMultiAtlas, loadSkybox, loadTextureAtlas, loadTiledMap, makeRng, normaliseVoxelBands, normaliseVoxelFoam, packFaceTint, packedAtlasResolver, parseHexColor, parsePaletteColors, placeFluidCircle, rampColor, registerBillboardEffect, registerTheme, resolveEasing, resolvePaletteBands, resolveSprite, resolveTheme, sampleCellLighting, setCeilSkirtTiles, setCeilingHeightOffset, setCeilingPanelCount, setFloorHeightOffset, setFloorSkirtTiles, setSkyPanelCount, showInventory, spriteToUvRect, stepFluid, toFaceRotation, underwaterState, updateFluidMask, variantFor, wallOffDoorGroup };
+export { BILLBOARD_EFFECT_MAX_MARGIN, DEFAULT_FLUID_LEVELS_PER_STEP, DEFAULT_PALETTE_LEVELS, DEFAULT_STEP_HEIGHT, DEFAULT_VARIANT_PATTERN, DEFAULT_VOXEL_FOAM_FADE_MS, EASINGS, FALL_FROM_E, FALL_FROM_N, FALL_FROM_S, FALL_FROM_W, FLUID_VISIBLE_THRESHOLD, IS_BLOCKED, IS_LIGHT_PASSABLE, IS_WALKABLE, MAX_FLUID_BANDS, MAX_MASS, MAX_VOXEL_BANDS, MAX_VOXEL_FRAMES, PALETTE_CHECK_MAX_COLORS, SHEET_SCROLL_FRAMES, THEMES, THEME_KEYS, UNDERWATER_LENS, VOXEL_POUR_WIDTH, attachDecorator, attachKeybindings, attachMinimap, attachSpawner, attachSurfacePainter, bandsFromFog, buildColliderFlags, buildMipLevel, buildVariantTable, capCells, capSides, ceilingTopY, clampPaletteTolerance, colliderFlagsFromSolid, computeCellLighting, computeDoorProgress, computeFaceCorners, computeLightLevels, createDoorMesh, createDungeonRenderer, createEntity, createFactionRegistry, createFactionRegistryFromTable, createFluidField, createFluidMask, createFluidSurface, createGame, createItem, createParticleLayer, createParticleSim, createVoxelFluidSurface, createWebSocketTransport, dungeonMapFromJson, dungeonMapToJson, easeInCubic, easeInOutCubic, easeInOutQuad, easeInQuad, easeOutCubic, easeOutQuad, exportDungeonMap, findDoorCandidates, findOffPaletteColors, fluidCellAt, fluidDepthAt, fluidFieldFromDungeon, fluidLevel, generateCellularDungeon, getTheme, hasBillboardEffect, importDungeonMap, isBlockedCell, isLightPassableCell, isWalkableCell, linear, loadMultiAtlas, loadSkybox, loadTextureAtlas, loadTiledMap, makeRng, normaliseVoxelBands, normaliseVoxelFoam, packFaceTint, packedAtlasResolver, parseHexColor, parsePaletteColors, placeFluidCircle, rampColor, registerBillboardEffect, registerTheme, resolveEasing, resolvePaletteBands, resolveSprite, resolveTheme, sampleCellLighting, setCeilSkirtTiles, setCeilingHeightOffset, setCeilingPanelCount, setFloorHeightOffset, setFloorSkirtTiles, setSkyPanelCount, showInventory, spriteToUvRect, stepFluid, toFaceRotation, underwaterState, updateFluidMask, variantFor, wallOffDoorGroup };
 
 //# sourceMappingURL=atomic-core.js.map

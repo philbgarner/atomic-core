@@ -10,8 +10,8 @@ export type { AtlasFrameRect, AtlasFrame, TextureAtlasJson, AtlasSource, PackedS
 export { THEMES, THEME_KEYS, resolveTheme, registerTheme, getTheme } from './dungeon/themes';
 export type { ThemeDef, ThemeSelector } from './dungeon/themes';
 export type { DungeonRendererOptions, DungeonRenderer, CellInfo, FaceTileSpec, DirectionFaceMap, LayerTarget, LayerFaceResult, LayerSpec, LayerHandle, SpriteMap, SkyboxFaces, SkyboxOptions, CameraMode, CameraOffset, CameraTarget, TopVisibility } from './rendering/dungeonRenderer';
-export { capCells, ceilingTopY } from './rendering/cellCaps';
-export type { CapCell, CapCells } from './rendering/cellCaps';
+export { capCells, capSides, ceilingTopY } from './rendering/cellCaps';
+export type { CapCell, CapCells, CapSide, CapSideDir } from './rendering/cellCaps';
 export { packFaceTint, computeFaceCorners } from './rendering/atlasGeometry';
 export { buildMipLevel } from './rendering/mipLevels';
 export type { MipRect } from './rendering/mipLevels';

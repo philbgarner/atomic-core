@@ -187,7 +187,7 @@ export type DungeonHandle = {
      * (`floorRotation`, `wallRotation`, `ceilRotation`, `topRotation`) and no tile arrays.
      * Emits `'cell-paint'` with the keys you passed. Tile-only changes update
      * the overlay texture in place; a changed rotation rebuilds the dungeon meshes,
-     * as does gaining or losing `top` paint or changing its first tile.
+     * as does gaining or losing `top` paint, changing its first tile, or changing `topHeight`.
      */
     paint(x: number, z: number, layers: SurfacePaintTarget): void;
     /**
@@ -688,6 +688,15 @@ export type SurfacePaintTarget = {
      * like `floorRotation`.
      */
     topRotation?: FaceRotation;
+    /**
+     * How high this solid cell's top sits, in height steps signed like
+     * `CellData.ceilingHeightOffset`: 0 = the base ceiling, above 0 lower, below
+     * 0 higher. Absent or null = automatic (the highest ceiling beside it). The
+     * sides that show where it stands over its neighbours use its wall texture,
+     * and are drawn even when the cell has no `top` paint. Only read from solid
+     * cells. Changing it rebuilds the dungeon meshes, like `floorRotation`.
+     */
+    topHeight?: number | null;
 };
 type SurfacePainterCallback = (ctx: {
     dungeon: DungeonHandle;

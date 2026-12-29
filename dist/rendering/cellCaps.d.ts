@@ -1,6 +1,7 @@
 /**
  * Pure rules for cell top caps: which cells get a cap (a quad facing up,
- * seen from above) and how high it sits. Used by the dungeon renderer's
+ * seen from above), how high it sits, and which sides show between caps of
+ * different heights. Used by the dungeon renderer's
  * "top" surface; exported so hosts (e.g. an editor) can mirror and test the
  * same rules.
  *
@@ -43,7 +44,8 @@ export declare function ceilingTopY(ceilVal: number, ceilingH: number, offsetSte
  * - A solid cell gets a cap at the highest ceiling among its in-bounds open
  *   N/S/W/E neighbours (an open-sky neighbour counts as `ceilingH`: its wall
  *   still rises to the rim), or at `ceilingH` when it has no open neighbour.
- *   From straight down this lines up with the tops of its walls.
+ *   From straight down this lines up with the tops of its walls. A solid cell
+ *   with its own `topHeight` sits there instead, whatever is beside it.
  * - Only cells where `hasTop(cx, cz)` is true are returned.
  *
  * @param width     Grid width in cells.
@@ -54,6 +56,43 @@ export declare function ceilingTopY(ceilVal: number, ceilingH: number, offsetSte
  * @param hasTop    Whether a cell draws a cap at all.
  * @param ceilingH  Base ceiling height (world units).
  * @param offsetStep World units per offset step.
+ * @param topHeight A solid cell's own cap height in offset steps, signed like
+ *                  `CellData.ceilingHeightOffset` (0 = `ceilingH`, above 0 is
+ *                  lower, below 0 higher), or null/undefined for the automatic
+ *                  height. Never called for open cells.
  */
-export declare function capCells(width: number, height: number, solid: ArrayLike<number>, ceilOff: ArrayLike<number> | undefined, hasTop: (cx: number, cz: number) => boolean, ceilingH: number, offsetStep: number): CapCells;
+export declare function capCells(width: number, height: number, solid: ArrayLike<number>, ceilOff: ArrayLike<number> | undefined, hasTop: (cx: number, cz: number) => boolean, ceilingH: number, offsetStep: number, topHeight?: (cx: number, cz: number) => number | null | undefined): CapCells;
+/** Which side of a cell a cap side is on. */
+export type CapSideDir = "north" | "south" | "west" | "east";
+/** One upright side under a cap's edge: the higher cell, the edge, and the span it covers. */
+export type CapSide = {
+    /** The higher cell, whose side this is. */
+    cx: number;
+    cz: number;
+    dir: CapSideDir;
+    /** Grid step to the lower cell; also the way the side faces. */
+    dx: number;
+    dz: number;
+    /** World Y of the bottom and top edges, `y0 < y1`. */
+    y0: number;
+    y1: number;
+};
+/**
+ * The sides that show where a cap stands higher than what is beside it, like
+ * the skirts of a floor step. Each faces the lower cell.
+ *
+ * - A solid cell has one toward every lower neighbour, from the top of what is
+ *   already drawn there (`wallTopY` for an open cell: its walls and ceiling;
+ *   the cap height for a solid one) up to its own cap.
+ * - An open cell has one only toward a lower solid neighbour. Between two open
+ *   cells the ceiling skirt is there already.
+ * - At the grid's edge what is outside counts as `outsideY`.
+ *
+ * `capY` gives a cell's cap height whether or not it draws a cap (null = open
+ * sky), and `hasSides` whether a cell draws its sides.
+ */
+export declare function capSides(width: number, height: number, solid: ArrayLike<number>, capY: (cx: number, cz: number) => number | null, wallTopY: (cx: number, cz: number) => number, hasSides: (cx: number, cz: number) => boolean, outsideY: number): {
+    solid: CapSide[];
+    open: CapSide[];
+};
 //# sourceMappingURL=cellCaps.d.ts.map

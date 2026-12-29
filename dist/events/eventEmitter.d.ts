@@ -95,8 +95,9 @@ export interface GameEventMap {
      * tile-name array for that surface (absent = unchanged, empty = unpainted).
      * `floorRotation` / `wallRotation` / `ceilRotation` hold the new quarter-turn
      * rotation (counter-clockwise, 0–3) when it was set (absent = unchanged).
+     * `topHeight` holds a solid cell's new top height (null = automatic).
      * Emitted by `dungeon.paint()` and `dungeon.unpaint()`; `unpaint()` sends
-     * every array empty and every rotation 0.
+     * every array empty, every rotation 0 and `topHeight` null.
      */
     'cell-paint': {
         x: number;
@@ -113,6 +114,7 @@ export interface GameEventMap {
         ceilRotation?: FaceRotation;
         top?: string[];
         topRotation?: FaceRotation;
+        topHeight?: number | null;
     };
     /**
      * A cell's solid flag changed via `dungeon.set()`. The renderer listens to
