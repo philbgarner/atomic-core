@@ -1,6 +1,7 @@
 /**
  * Pure rules for cell top caps: which cells get a cap (a quad facing up,
- * seen from above) and how high it sits. Used by the dungeon renderer's
+ * seen from above), how high it sits, and which sides show between caps of
+ * different heights. Used by the dungeon renderer's
  * "top" surface; exported so hosts (e.g. an editor) can mirror and test the
  * same rules.
  *
@@ -50,7 +51,8 @@ export function ceilingTopY(
  * - A solid cell gets a cap at the highest ceiling among its in-bounds open
  *   N/S/W/E neighbours (an open-sky neighbour counts as `ceilingH`: its wall
  *   still rises to the rim), or at `ceilingH` when it has no open neighbour.
- *   From straight down this lines up with the tops of its walls.
+ *   From straight down this lines up with the tops of its walls. A solid cell
+ *   with its own `topHeight` sits there instead, whatever is beside it.
  * - Only cells where `hasTop(cx, cz)` is true are returned.
  *
  * @param width     Grid width in cells.
@@ -61,6 +63,10 @@ export function ceilingTopY(
  * @param hasTop    Whether a cell draws a cap at all.
  * @param ceilingH  Base ceiling height (world units).
  * @param offsetStep World units per offset step.
+ * @param topHeight A solid cell's own cap height in offset steps, signed like
+ *                  `CellData.ceilingHeightOffset` (0 = `ceilingH`, above 0 is
+ *                  lower, below 0 higher), or null/undefined for the automatic
+ *                  height. Never called for open cells.
  */
 export function capCells(
   width: number,
@@ -70,6 +76,7 @@ export function capCells(
   hasTop: (cx: number, cz: number) => boolean,
   ceilingH: number,
   offsetStep: number,
+  topHeight?: (cx: number, cz: number) => number | null | undefined,
 ): CapCells {
   const out: CapCells = { solid: [], open: [] };
   const isSolid = (cx: number, cz: number) =>
@@ -115,7 +122,82 @@ export function capCells(
         }
       }
       if (y === -Infinity) y = ceilingH;
+      const own = topHeight?.(cx, cz);
+      if (typeof own === "number" && Number.isFinite(own))
+        y = ceilingTopY(128 + own, ceilingH, offsetStep);
       out.solid.push({ cx, cz, y, lightDx, lightDz });
+    }
+  }
+  return out;
+}
+
+/** Which side of a cell a cap side is on. */
+export type CapSideDir = "north" | "south" | "west" | "east";
+
+/** One upright side under a cap's edge: the higher cell, the edge, and the span it covers. */
+export type CapSide = {
+  /** The higher cell, whose side this is. */
+  cx: number;
+  cz: number;
+  dir: CapSideDir;
+  /** Grid step to the lower cell; also the way the side faces. */
+  dx: number;
+  dz: number;
+  /** World Y of the bottom and top edges, `y0 < y1`. */
+  y0: number;
+  y1: number;
+};
+
+const SIDES: readonly [CapSideDir, number, number][] = [
+  ["north", 0, -1],
+  ["south", 0, 1],
+  ["west", -1, 0],
+  ["east", 1, 0],
+];
+
+/**
+ * The sides that show where a cap stands higher than what is beside it, like
+ * the skirts of a floor step. Each faces the lower cell.
+ *
+ * - A solid cell has one toward every lower neighbour, from the top of what is
+ *   already drawn there (`wallTopY` for an open cell: its walls and ceiling;
+ *   the cap height for a solid one) up to its own cap.
+ * - An open cell has one only toward a lower solid neighbour. Between two open
+ *   cells the ceiling skirt is there already.
+ * - At the grid's edge what is outside counts as `outsideY`.
+ *
+ * `capY` gives a cell's cap height whether or not it draws a cap (null = open
+ * sky), and `hasSides` whether a cell draws its sides.
+ */
+export function capSides(
+  width: number,
+  height: number,
+  solid: ArrayLike<number>,
+  capY: (cx: number, cz: number) => number | null,
+  wallTopY: (cx: number, cz: number) => number,
+  hasSides: (cx: number, cz: number) => boolean,
+  outsideY: number,
+): { solid: CapSide[]; open: CapSide[] } {
+  const out: { solid: CapSide[]; open: CapSide[] } = { solid: [], open: [] };
+  const isSolid = (cx: number, cz: number) => (solid[cz * width + cx] ?? 0) > 0;
+  for (let cz = 0; cz < height; cz++) {
+    for (let cx = 0; cx < width; cx++) {
+      if (!hasSides(cx, cz)) continue;
+      const y1 = capY(cx, cz);
+      if (y1 === null) continue;
+      const own = isSolid(cx, cz);
+      for (const [dir, dx, dz] of SIDES) {
+        const nx = cx + dx;
+        const nz = cz + dz;
+        let y0 = outsideY;
+        if (nx >= 0 && nz >= 0 && nx < width && nz < height) {
+          if (isSolid(nx, nz)) y0 = capY(nx, nz) ?? outsideY;
+          else if (own) y0 = wallTopY(nx, nz);
+          else continue;
+        }
+        if (y1 - y0 > 0.001)
+          (own ? out.solid : out.open).push({ cx, cz, dir, dx, dz, y0, y1 });
+      }
     }
   }
   return out;
